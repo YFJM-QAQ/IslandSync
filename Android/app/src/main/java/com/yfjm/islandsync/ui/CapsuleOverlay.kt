@@ -36,6 +36,7 @@ import com.yfjm.islandsync.core.MediaContent
 import com.yfjm.islandsync.core.PlatformInfo
 import com.yfjm.islandsync.core.SyncObject
 import com.yfjm.islandsync.service.IslandNotificationListener
+import com.yfjm.islandsync.vivo.VivoCompanionBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -151,15 +152,16 @@ class CapsuleOverlay(private val context: Context) {
     }
 
     /**
-     * 只在 ColorOS 流体云通知模式下生效：
+     * ColorOS 17 和 vivo OriginOS 7 共用同一套布局逻辑：
      * 单岛保持顶部；系统还有别的岛时放到底部，避开高度不固定的系统堆叠。
      */
     private fun applyPlacement() {
         val box = box ?: return
         val lp = box.layoutParams as? FrameLayout.LayoutParams ?: return
         val engine = PlatformInfo.effectiveEngine(context)
-        val count = if (engine == IslandEngine.COLOROS) otherIslandCount() else 0
-        val bottom = engine == IslandEngine.COLOROS && count > 0
+        val stackAware = engine == IslandEngine.COLOROS || engine == IslandEngine.VIVO
+        val count = if (stackAware) otherIslandCount() else 0
+        val bottom = stackAware && count > 0
         if (bottom) {
             lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             lp.topMargin = 0
@@ -173,12 +175,16 @@ class CapsuleOverlay(private val context: Context) {
         Log.i(TAG, "placement engine=$engine otherIslands=$count bottom=$bottom")
     }
 
-    /** 系统里其它应用当前显示的岛数量（排除本应用、系统 UI 和普通通知）。 */
+    /** 系统里其它应用当前显示的岛数量（排除本应用、本应用 vivo 通信小包、系统 UI 和普通通知）。 */
     private fun otherIslandCount(): Int {
         val active = IslandNotificationListener.activeNotifications() ?: return 0
+        val ownCompanion = if (PlatformInfo.effectiveEngine(context) == IslandEngine.VIVO) {
+            VivoCompanionBridge.PACKAGE
+        } else null
         return active.count { sbn ->
             val pkg = sbn.packageName
             pkg != context.packageName &&
+                pkg != ownCompanion &&
                 pkg != "android" &&
                 !pkg.endsWith("systemui") &&
                 isIslandNotification(sbn.notification)
