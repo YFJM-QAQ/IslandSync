@@ -53,6 +53,8 @@ data class PairingDialogStyle(
     val onPrimary: Color,
     /** 配对弹窗的遮罩颜色由主题显式控制，不使用平台默认 dim。 */
     val scrim: Color,
+    /** Miuix 使用绿色状态点；Material 跟随主题色。本机和其它设备共用同一规则。 */
+    val useGreenStatusDots: Boolean = false,
 )
 
 /** “连接”页：设备配对入口，配对只在打开弹出的搜索窗口期间进行。 */
@@ -109,8 +111,9 @@ fun PairingEntryPage(
                 .background(cardColor)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
+            val statusColor = if (style.useGreenStatusDots) Color(0xFF4CAF50) else style.primary
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("●", color = style.primary, fontSize = 12.sp)
+                Text("●", color = statusColor, fontSize = 12.sp)
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(myName, color = style.onSurface, fontSize = 15.sp)
@@ -122,7 +125,7 @@ fun PairingEntryPage(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         if (peer.online) "●" else "○",
-                        color = if (peer.online) Color(0xFF4CAF50) else style.onSurfaceVariant,
+                        color = if (peer.online) statusColor else style.onSurfaceVariant,
                         fontSize = 12.sp,
                     )
                     Spacer(Modifier.width(8.dp))

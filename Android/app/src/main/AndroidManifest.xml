@@ -8,8 +8,8 @@
     <!-- WiFi 组播锁：没它组播包会被网卡直接过滤，而且不报错 -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Android 16 引入 / 17 强制的 Local Network Protection。
-         没有它，访问 192.168.x.x 会 sendto EPERM，而 INTERNET / netpolicy 全部正常，极难排查。 -->
+    <!-- Android 17 (API 37) 强制的本地网络运行时权限；Android 16 仍需 NEARBY_WIFI_DEVICES。
+         没有本地网络权限，访问 192.168.x.x 会 sendto EPERM，而 INTERNET / netpolicy 全部正常，极难排查。 -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- 「附近的设备」组：Android 13+ 的 NEARBY_WIFI_DEVICES。

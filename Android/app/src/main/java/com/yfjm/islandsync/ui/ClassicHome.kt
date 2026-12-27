@@ -173,6 +173,7 @@ fun ClassicHome(
                                 primary = MaterialTheme.colorScheme.primary,
                                 onPrimary = MaterialTheme.colorScheme.onPrimary,
                                 scrim = Color.Black.copy(alpha = 0.42f),
+                                useGreenStatusDots = false,
                             ),
                             myName = myName,
                             myModel = myModel,

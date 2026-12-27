@@ -169,6 +169,7 @@ fun MiuixHome(
                             primary = colors.primary,
                             onPrimary = colors.onPrimary,
                             scrim = Color.Black.copy(alpha = 0.32f),
+                            useGreenStatusDots = true,
                         ),
                         myName = myName,
                         myModel = myModel,

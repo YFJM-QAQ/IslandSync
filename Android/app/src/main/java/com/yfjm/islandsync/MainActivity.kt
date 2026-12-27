@@ -108,9 +108,10 @@ class MainActivity : ComponentActivity() {
         }
 
         // 附近设备 / 本地网络
+        // Android 16 的本地网络保护仍走 NEARBY_WIFI_DEVICES；ACCESS_LOCAL_NETWORK 从 Android 17 (API 37) 才生效
         val netPerms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33) netPerms += Manifest.permission.NEARBY_WIFI_DEVICES
-        if (Build.VERSION.SDK_INT >= 36) netPerms += "android.permission.ACCESS_LOCAL_NETWORK"
+        if (Build.VERSION.SDK_INT >= 37) netPerms += "android.permission.ACCESS_LOCAL_NETWORK"
         val missingNet = netPerms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missingNet.isNotEmpty()) requestPermissions(missingNet.toTypedArray(), 1002)
 
@@ -198,10 +199,17 @@ class MainActivity : ComponentActivity() {
                         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                             PackageManager.PERMISSION_GRANTED
                     } else true),
-                    "本地网络权限" to (if (Build.VERSION.SDK_INT >= 36) {
-                        checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
-                            PackageManager.PERMISSION_GRANTED
-                    } else true),
+                    "本地网络权限" to when {
+                        // Android 17+：正式运行时权限 ACCESS_LOCAL_NETWORK
+                        Build.VERSION.SDK_INT >= 37 ->
+                            checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
+                                PackageManager.PERMISSION_GRANTED
+                        // Android 13–16：附近设备（Android 16 的本地网络保护也映射到这里）
+                        Build.VERSION.SDK_INT >= 33 ->
+                            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                                PackageManager.PERMISSION_GRANTED
+                        else -> true
+                    },
                     "通知使用权" to hasNotificationAccess(),
                     "通知提升（实时更新）" to (if (Build.VERSION.SDK_INT >= 36) {
                         getSystemService(android.app.NotificationManager::class.java)
