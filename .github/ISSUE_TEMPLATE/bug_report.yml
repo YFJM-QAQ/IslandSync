@@ -1,0 +1,141 @@
+name: Bug Report
+description: Report a crash, malfunction, or visual issue
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please fill in the environment details and reproduction steps as completely as possible. Before submitting, make sure you are using the latest version and remove personal or sensitive information from logs and screenshots.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Android main app
+        - Android vivo companion
+        - Windows PC
+        - Multiple platforms
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Version shown in settings or in the APK filename, for example 1.0.0 (versionCode 11)
+      placeholder: 1.0.0 (versionCode 11)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device model
+      placeholder: e.g. 23117RK66C / V2520A / PC model
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS version
+      placeholder: e.g. HyperOS 3.0.100 (Android 16, SDK 36) / OriginOS 7 (Android 17) / Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: ui_style
+    attributes:
+      label: UI style
+      options:
+        - Miuix
+        - Material
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Island engine / mode
+      options:
+        - Auto
+        - Custom capsule overlay
+        - vivo native atomic island
+        - ColorOS fluid cloud
+        - Other system island
+        - Not sure
+    validations:
+      required: false
+  - type: input
+    id: theme
+    attributes:
+      label: Theme / theme pack
+      description: Default, custom accent color, app theme pack, or capsule theme name
+      placeholder: Default / theme pack name
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem description
+      description: Clearly describe what went wrong
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Go to ...
+        3. Tap ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Reproducibility
+      options:
+        - Always
+        - Intermittent
+        - Happened only once
+    validations:
+      required: true
+  - type: textarea
+    id: permissions_network
+    attributes:
+      label: Permissions and network environment
+      description: Same Wi-Fi or not, pairing status, permission states, etc.
+      placeholder: |
+        - Same Wi-Fi:
+        - Successfully paired:
+        - Notification listener / overlay / notifications / local network or nearby devices:
+        - vivo companion permissions (if applicable):
+        - PC firewall (if applicable):
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and attachments
+      description: Screenshots, screen recordings, logcat, dumpsys, or error logs can be attached here. Remove private information before submitting.
+    validations:
+      required: false
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you have already tried
+      placeholder: e.g. restarted the app, re-paired, switched UI style, reinstalled
+    validations:
+      required: false
