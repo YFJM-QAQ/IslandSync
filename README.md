@@ -1,6 +1,6 @@
 # 岛际通 · IslandSync
 
-<img src="design/icon-preview.png" alt="岛际通图标" width="128" />
+<img src="docs/icon-preview.png" alt="岛际通图标" width="128" />
 
 **岛与岛之间，一触即通。**
 
@@ -32,8 +32,8 @@
 以下系统/设备已支持：
 
 - **vivo / iQOO：OriginOS 7 **（iQOO Neo11 / V2520A，Android 17 / SDK 37）— 需同时安装主包和 vivo 通信组件，并在 vivo 权限管理里将通信组件全部权限打开
-- 小米 / 红米 / POCO：HyperOS 3.0.300+（HyperOS 3.0.307 / 4）
-- OPPO / 一加：ColorOS 16+（ColorOS 17）
+- 小米 / 红米 / POCO：HyperOS 3.0.300+（Redmi K70 Pro / Xiaomi 15 Pro / Redmi K90 Pro : HyperOS 3.0.307 / 4.0.5.0 / 4.0.8.0）
+- OPPO / 一加：ColorOS 16+ （OnePlus 12 : ColorOS 17）
 
 其他 Android 16+ 系统为理论支持。
 
