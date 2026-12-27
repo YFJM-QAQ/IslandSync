@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('app/src/main/assets/device_models.tsv', '.'), ('design/icon.ico', 'design')]
+datas = [('device_models.tsv', '.'), ('icon.ico', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('winrt')
@@ -42,5 +42,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='design/icon.ico',
+    icon='icon.ico',
 )
