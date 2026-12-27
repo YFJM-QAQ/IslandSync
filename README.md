@@ -2,6 +2,9 @@
 
 <img src="docs/icon-preview.png" alt="IslandSync icon" width="128" />
 
+[中文详情页](https://github.com/YFJM-QAQ/IslandSync/blob/main/readme_cn.md)  
+[gitee中文镜像站](https://gitee.com/yfjm_qaq/island-sync)
+
 **Island to island, connected in a tap.**
 
 IslandSync is a cross-device media control synchronization tool: Android phones and Windows PCs automatically discover each other on the same local network, place the media currently playing on each device into an "island" for synchronized display, and support remote previous-track, pause, and resume playback.
