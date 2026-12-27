@@ -6,7 +6,7 @@
 
 岛际通是一个跨设备媒体控件同步工具：Android 手机和 Windows PC 在同一局域网内自动发现，把各自正在播放的媒体放进“岛”里同步显示，并支持远程切歌、暂停和继续播放。
 
-> 当前为早期测试版本，应用版本 `1.0.0`，协议版本 `2.0`。目前只有 Android 和 Windows PC 两端。
+> 当前版本：应用版本 `1.0.0`，协议版本 `2.0`。目前只有 Android 和 Windows PC 两端。
 
 ---
 
@@ -29,13 +29,13 @@
 
 ## 明确适配名单
 
-以下系统/设备已实测可用：
+以下系统/设备已支持：
 
 - **vivo / iQOO：OriginOS 7 **（iQOO Neo11 / V2520A，Android 17 / SDK 37）— 需同时安装主包和 vivo 通信组件，并在 vivo 权限管理里将通信组件全部权限打开
-- 小米 / 红米 / POCO：HyperOS 3.1+（实测 HyperOS 3 / 4）
-- OPPO / 一加：ColorOS 16+（实测 ColorOS 17）
+- 小米 / 红米 / POCO：HyperOS 3.0.300+（HyperOS 3.0.307 / 4）
+- OPPO / 一加：ColorOS 16+（ColorOS 17）
 
-其他 Android 16+ 系统为理论支持，需实测。
+其他 Android 16+ 系统为理论支持。
 
 ---
 
@@ -43,17 +43,15 @@
 
 当前构建产物：
 
-- Android 标准主包 APK：[out/岛际通-1.0.0.apk](out/岛际通-1.0.0.apk)（`com.yfjm.islandsync`）
-- Android vivo 原子岛通信组件：[out/岛际通-vivo通信组件.apk](out/岛际通-vivo通信组件.apk)（`com.example.liveupdatetest`，仅负责 vivo promoted 通知）
-- Windows PC：[out/岛际通PC.exe](out/岛际通PC.exe)
+- Android 标准主包 APK：岛际通.apk（`com.yfjm.islandsync`）
+- Android vivo 原子岛通信组件：岛际通-vivo通信组件.apk（`com.example.liveupdatetest`，仅负责 vivo promoted 通知）
+- Windows PC：岛际通PC.exe
 
-> 所有新构建产物统一输出到 `out/`。APK 目前是 debug 签名构建；PC 端是单文件 exe。
->
-> vivo 使用“主包 + 通信小包”结构：主包保持正常包名和全部业务逻辑；小包只把主包发来的标题/歌手/进度/封面/颜色发成 vivo 可提升的原生通知，并把点击、上一首/暂停/下一首回传给主包。两个 APK 必须使用同一签名证书；先装主包，再装 vivo 通信组件，然后在权限管理里把 vivo 通信组件的全部权限打开。主包设置页会显示“vivo 原子岛通信组件 / 通信权限”状态，并可从“打开应用权限设置”跳到小包。小包只用于 vivo 设备，不是 GitHub 正式主包。
+> vivo 使用“主包 + 通信小包”结构：主包保持正常包名和全部业务逻辑；小包只把主包发来的标题/歌手/进度/封面/颜色发成 vivo 可提升的原生通知，并把点击、上一首/暂停/下一首回传给主包。两个 APK 必须使用同一签名证书；先装主包，再装 vivo 通信组件，然后在权限管理里把 vivo 通信组件的全部通知权限打开。主包设置页会显示“vivo 原子岛通信组件 / 通信权限”状态，并可从“打开应用权限设置”跳到小包。小包只用于 vivo 设备， 其他ROM无需安装。
 
 ### Android
 
-要求 Android 8.0+（minSdk 26）。
+要求 Android 8.0+（minSdk 26），推荐 Android 16.0+
 
 1. 安装 APK
 2. 打开应用，授予需要的权限：
@@ -69,8 +67,8 @@
 
 ### vivo 原子岛
 
-1. 安装主包 `out/岛际通-1.0.0.apk`
-2. 再安装 `out/岛际通-vivo通信组件.apk`（必须与主包同签名；小包只负责原子岛通信；UI 为通信组件单页，套用与主包一致的 Miuix/Material 皮肤）
+1. 安装主包 `岛际通-1.0.0.apk`
+2. 再安装 `岛际通-vivo通信组件.apk`（必须与主包同签名；小包只负责原子岛通信；UI 为通信组件单页，套用与主包一致的 Miuix/Material 皮肤）
 3. 打开“岛际通 vivo 通信组件”，进入应用权限设置，把通知、实时更新/原子岛、后台/自启动等 vivo 权限全部打开
 4. 小包内的“主题”可独立选择 UI风格、应用主题、关闭遮罩（Material 风格下还有主题颜色），支持导入应用主题包；不包含胶囊主题
 5. 回到主包，在“同步”页确认“vivo 原子岛通信组件”和“vivo 原子岛通信权限”都亮起，通知开关开启
@@ -147,8 +145,8 @@ cd E:\Codes\IslandSync
 APK 输出：
 
 ```text
-app/build/outputs/apk/debug/app-debug.apk     # 标准主包，com.yfjm.islandsync
-vivo/build/outputs/apk/debug/vivo-debug.apk   # vivo 原子岛通信组件，com.example.liveupdatetest
+app/build/outputs/apk/release/app-release.apk     # 标准主包，com.yfjm.islandsync
+vivo/build/outputs/apk/release/vivo-release.apk   # vivo 原子岛通信组件，com.example.liveupdatetest
 ```
 
 打包完成后把 APK/PC exe 复制到 `out/`。
@@ -179,7 +177,7 @@ cd E:\Codes\IslandSync
 输出：
 
 ```text
-dist/岛际通PC.exe
+岛际通PC.exe
 ```
 
 ---
@@ -255,8 +253,7 @@ Android 主程序主要模块（`Android/app/src/main/java/com/yfjm/islandsync/`
 
 ## 已知限制
 
-- 早期测试项目，未提供正式签名和自动更新
-- 仅支持 Android + Windows PC；不支持 iOS、macOS、Linux、HarmonyOS NEXT 完整发送端
+- 仅支持 Android + Windows PC；不支持 iOS、macOS、Linux、HarmonyOS NEXT 
 - 依赖局域网组播/广播；AP 隔离、多网卡、防火墙可能阻挡发现
 - 配对使用 6 位验证码，没有二维码配对
 - 没有单播/TCP 兜底或 BLE 通道
