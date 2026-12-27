@@ -60,7 +60,7 @@
    - 通知使用权（用于读取系统媒体会话）
    - 悬浮窗权限（用于显示自绘胶囊）
    - 通知权限（用于系统岛/前台通知）
-   - 本地网络权限（Android 16+ 会单独询问）
+   - 本地网络权限（Android 17+ 为“本地网络”；Android 16 及以下使用“附近的设备”权限）
 3. 建议关闭本应用的电池优化，避免后台被系统清理
 4. 在“同步”页确认“通知开关 / 采集开关 / 组播开关”已开启
 5. 两台设备都打开“连接”页 →“搜索设备 / 配对”，在列表里选择对方
@@ -156,7 +156,7 @@ vivo/build/outputs/apk/debug/vivo-debug.apk   # vivo 原子岛通信组件，com
 当前 `app/build.gradle.kts`：
 
 - `applicationId = com.yfjm.islandsync`
-- `versionCode = 9`
+- `versionCode = 10`
 - `versionName = "1.0.0"`
 - `minSdk = 26`，`targetSdk = 37`
 
