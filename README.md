@@ -156,7 +156,7 @@ vivo/build/outputs/apk/debug/vivo-debug.apk   # vivo 原子岛通信组件，com
 当前 `app/build.gradle.kts`：
 
 - `applicationId = com.yfjm.islandsync`
-- `versionCode = 10`
+- `versionCode = 11`
 - `versionName = "1.0.0"`
 - `minSdk = 26`，`targetSdk = 37`
 
