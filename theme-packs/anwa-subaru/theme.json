@@ -1,0 +1,15 @@
+{
+  "id": "anwa-subaru",
+  "name": "安和昴",
+  "themeColor": "#76BD53FF",
+  "day": {
+    "fill": "#F5FBF1FF",
+    "image": "images/day.jpg",
+    "blur": false
+  },
+  "night": {
+    "fill": "#08110CFF",
+    "image": "images/night.jpg",
+    "blur": false
+  }
+}

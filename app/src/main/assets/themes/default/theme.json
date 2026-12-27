@@ -1,0 +1,12 @@
+{
+  "name": "默认",
+  "themeColor": "#0A59F7FF",
+  "day": {
+    "fill": "#FFFFFFFF",
+    "blur": false
+  },
+  "night": {
+    "fill": "#242424FF",
+    "blur": false
+  }
+}
