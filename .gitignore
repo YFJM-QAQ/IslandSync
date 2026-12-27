@@ -7,6 +7,12 @@ Thumbs.db
 .kotlin/
 local.properties
 
+# Signing secrets — never commit release keys or passwords
+keystore.properties
+*.jks
+*.keystore
+*.p12
+
 # Build outputs (all modules)
 build/
 *.apk
