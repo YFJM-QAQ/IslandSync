@@ -1,0 +1,34 @@
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.iml
+.idea/
+.gradle/
+.kotlin/
+local.properties
+
+# Build outputs (all modules)
+build/
+*.apk
+*.aab
+*.idsig
+
+# Python runtime / caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local packaging & runtime artifacts
+/out/
+/dist/
+/dsh-code-back/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# vivo probe portable runtime binaries / packaged outputs
+/vivo-probe-portable/
+/vivo-probe-portable.zip
+
+# Temporary research directory
+/tmp_vivo/

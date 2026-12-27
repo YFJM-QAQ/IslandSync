@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- 由主包定义；两包同一签名证书才会被授予 -->
+    <uses-permission android:name="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE" />
+
+    <queries>
+        <package android:name="com.yfjm.islandsync" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="岛际通 vivo 通信组件"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".VivoCompanionActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 只接收主包发来的展示数据；signature 权限保护 -->
+        <receiver
+            android:name=".VivoCompanionReceiver"
+            android:exported="true"
+            android:permission="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE">
+            <intent-filter>
+                <action android:name="com.yfjm.islandsync.action.VIVO_COMPANION_UPDATE" />
+                <action android:name="com.yfjm.islandsync.action.VIVO_COMPANION_CANCEL" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 主包查询小包的权限状态 -->
+        <provider
+            android:name=".VivoCompanionProvider"
+            android:authorities="com.example.liveupdatetest.vivo.status"
+            android:exported="true"
+            android:readPermission="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE"
+            android:writePermission="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE" />
+    </application>
+</manifest>

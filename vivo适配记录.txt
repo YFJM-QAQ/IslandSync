@@ -1,0 +1,121 @@
+# IslandSync · vivo OriginOS 7 适配记录
+
+记录时间：2026-12-24
+测试机：vivo X300 Pro（V2502A / PD2502），OriginOS 7，Android 17（SDK 37），构建 `PD2502B_A_17.1.13.26.W10`
+参考包：实况通知 `com.spark.noticeflow`（3.12.0 / 3.16.0）、实况蓝岛 `com.linecorp.linemanth`（3.12.0 / 3.16.0）
+
+> 2026-12-26 更新：iQOO Neo11 / **OriginOS 7 国行**已实测通过白名单通信分包上原子岛，已加入 README 的「明确适配名单」。下面的早期失败记录保留作历史过程。
+
+## 一句话结论（2026-12-24 早期测试，已被 12-26 结果更新）
+
+vivo 国行 OriginOS 7 **没有给普通第三方 App 开放原子岛**（标准 Android 16「Live Updates / promoted 通知」这条路被系统层挡住）。
+我们和参考 App 在这台机器上都没能上岛；参考 App 自己写的支持列表也只列了 **「vivo / iQOO（OriginOS 国际版）」**，国行不在内。
+
+## 我们试过的（全部无效）
+
+| 尝试 | 结果 |
+|---|---|
+| 标准 promoted 通知：`Notification.ProgressStyle` + `setRequestPromotedOngoing(true)` + 反射 `FLAG_PROMOTED_ONGOING (0x40000)` | 发通知时 `finalFlags=0x4000a`（含 0x40000），但 `dumpsys notification` 里 **没有 `PROMOTED_ONGOING`**（系统剥掉） |
+| 通知里塞 vivo **SuperX extras**：`notification.superx.islandNotify` / `customSuperx` / `baseInfos.title` / `infos.leftMain` / `infos.rightMain` / `infos.progress` / `keepDuration` | extras 确实进通知了（dumpsys 可见 7 个 key），**系统不消费**，无岛 |
+| 通知加 `category=progress` + `vis=PUBLIC` | 通知中心出现“原子通知形式的实时活动”卡片；顶部原子岛仍不出现 |
+| `NotificationManager.canPostPromotedNotifications()` | 初始 **false**；把 `POST_PROMOTED_NOTIFICATIONS` 的 appop（pkg + uid）改成 `allow` 后变 **true** |
+| 手工往 `settings secure liveupdate_whitelist_pkgs` 追加 `com.yfjm.islandsync` | 生效（系统里能读到），但 **重启后被系统还原**（我们那条被删） |
+| 设置里把 App 加入「优先显示」（`key_ongoing_app_list` 已含我们） | 无效 |
+| 安装参考 App（实况通知 3.12.0 + 实况蓝岛 3.12.0），切到「vivo/iQOO 原子岛」，开网速岛 | 它自己日志 `decision rejected reason=FEATURE_DISABLED`；companion 的通知（id 10000 / channel `live_capsule_channel`）flags 里也没有 `PROMOTED_ONGOING`，`island_state_json` 始终指向 `com.vivo.musicwidgetmix` |
+| 重启 / SystemUI（无法重启，pkill 无权限；adb 重启后授权要重弹） | 无变化 |
+
+## 摸到的 vivo 私有机制（证据）
+
+- `settings secure liveupdate_whitelist_pkgs`：vivo 的 Live Updates 白名单，全是合作方/测试包
+  ```
+  com.vivo.systemuitesttophone, com.google.android.apps.maps, com.linecorp.linemanth,
+  com.android.cts.verifier, com.example.liveupdatetest, com.application.zomato,
+  com.grofers.customerapp, ctrip.english, com.vtest.androidnewfeatures17test,
+  com.google.android.apps.walletnfcrel
+  ```
+  参考 App 的 companion 包名 `com.linecorp.linemanth` 正巧在这张表里。
+- `cmd appops get com.yfjm.islandsync POST_PROMOTED_NOTIFICATIONS` → `Uid mode: ... ignore`（默认拒绝）。
+  这是 `canPostPromotedNotifications()` 返回 false 的直接原因。
+- `settings secure island_state_json`：系统写的“当前岛”状态，只有 vivo 自己的 `com.vivo.musicwidgetmix` 会进去；我们从来没被写进去。
+- `settings secure key_ongoing_app_list`：设置里的「优先显示」列表（我们的包一直在里面，但没用）。
+- `settings secure vivo_keyguard_widget_music_island=1` / `music_widget_mix_island_setting_touched=1`。
+
+## 从参考 App 里读到的
+
+**实况蓝岛（companion）** `com.linecorp.linemanth`（3.12 与 3.16 的 Manifest 完全一样）：
+
+```
+permission  com.spark.noticeflow.permission.VIVO_CAPSULE_BRIDGE (signature)
+receiver    VivoCapsuleBridgeReceiver  ← ACTION_UPDATE_CAPSULE / ACTION_STOP_CAPSULE
+provider    VivoCapsuleProvider        ← authority com.linecorp.linemanth.island.provider
+service     VivoCapsuleHostService     ← foregroundServiceType=specialUse
+            PROPERTY_SPECIAL_USE_FGS_SUBTYPE = "Live capsule updates for vivo OriginOS island"
+activity    VivoCapsuleActivity        ← 带 intent-filter android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS
+uses        POST_NOTIFICATIONS / POST_PROMOTED_NOTIFICATIONS / FOREGROUND_SERVICE_SPECIAL_USE ...
+```
+
+它 UI 上写着：
+
+```
+实况蓝岛与实况通知主应用必须使用同一签名证书；请勿安装第三方改包。
+实况通知主应用发出的内容将自动通过本模块展示在原子岛。
+在「上岛方式」中选择「vivo/iQOO 原子岛」。
+确保上方 4 项权限与电池白名单均为「已开启」。
+```
+
+→ 也就是说：**companion 只为“实况通知”自己服务（同签名），并不是给别人的 API**。
+
+**3.16 的新东西**：`实况通知` 里多了一套 SDK：
+
+```
+com.spark.noticeflow.sdk.*   NoticeFlowClient / IslandSdk / SdkBridgeService /
+                             SdkSessionPool / SdkWireFrame / SdkWhitelistManager
+permission                   com.spark.noticeflow.sdk.permission.ACCESS
+错误码                       CODE_OK / CODE_ERROR_INVALID_CONTENT / QUOTA_EXCEEDED /
+                             RATE_LIMITED / SDK_DISABLED / SERVICE_UNAVAILABLE /
+                             SESSION_NOT_FOUND / UNAUTHORIZED
+```
+
+更新日志：「实况蓝岛支持第三方应用接入上岛，并加入调用频率保护、文本长度裁剪与使用归属校验」。
+→ 所谓“第三方接入”是集成**实况通知的 SDK**（包名白名单 + 会话配额 + 频率限制），需要找作者授权，不是 vivo 的系统接口。
+
+## 参考 App 支持列表（来自其官方）
+
+```
+小米/红米/POCO    澎湃 OS 国内版 3.0.300+（国际版也支持）
+vivo / iQOO      OriginOS 国际版          ← 国行不在内
+荣耀             MagicOS 国内版 10.0.0.155+
+OPPO / 一加      ColorOS / OxygenOS 16+
+三星             OneUI 8+
+Nothing OS       Android 17
+```
+
+## 还剩下的可能（未验证 / 未做）
+
+1. **包名伪装**：改 `applicationId` 成白名单里的空包名（建议 `com.example.liveupdatetest`），验证 vivo 是否只认包名。成本低、一次测试即知。
+2. **集成实况通知 SDK**：需联系作者（酷安 @Spark / skcts.top）申请 `sdk.permission.ACCESS` + 包名白名单。等于把上岛外包给第三方 App。
+3. **vivo 官方合作 / 白名单**：唯一“原生”路径，个人几乎拿不到。
+4. **假装音乐 App**（MediaSession 上报播放）→ 可能进入 vivo 的“音乐岛”（`island_state_json` 一直显示 `com.vivo.musicwidgetmix`，那是另一套机制）。灰产玩法，未验证。
+5. **自绘胶囊**（悬浮窗）—— 唯一完全可控、已验证可显示的替代方案。
+6. **root / LSPosed hook**：LSPosed hook `shouldLiveUpdateConvertToIsland` 是唯一能强开的路；但这台 X300 Pro 解不了 BL，此路不通（且风险高）。
+
+## 给以后（如果还能拿到机器）的实验顺序
+
+1. 装一个 `applicationId=com.example.liveupdatetest` 的变体，看会不会上岛（一次性判定「白名单只认包名」）。
+2. 若不行：找作者要 SDK 接入方式。
+3. 若都不行：vivo 国行就用自绘胶囊（`IslandEngine.VIVO` 走 `CapsuleOverlay`），其他厂商照旧走系统岛。
+
+## 2026-12-26 最终实测结论（iQOO Neo11，白名单包名伪装可行）
+
+- 测试机：iQOO Neo11（V2520A），用无线 ADB 连接。
+- 白名单包名 `com.example.liveupdatetest` + 标准 `Notification.ProgressStyle` + `setRequestPromotedOngoing(true)` 是可行的。
+- 关键不是 `superx.islandNotify/customSuperx`（参考 App 实况通知 3.16.0 / 实况蓝岛 3.16.0 的 dex 里根本没有这些字符串），也不是用反射强置 `FLAG_PROMOTED_ONGOING`。
+- 真正门槛是用户授权：在 vivo 权限管理里把该应用的全部权限打开后，`cmd appops get com.example.liveupdatetest POST_PROMOTED_NOTIFICATIONS` 从 `ignore` 变成 `Uid mode: allow`，之后重发通知即出现原子岛。
+- 成功后 `dumpsys notification` 中：
+  - `originalFlags=ONGOING_EVENT|ONLY_ALERT_ONCE`（应用发出来的原始值）
+  - `flags=ONGOING_EVENT|ONLY_ALERT_ONCE|PROMOTED_ONGOING`（系统后来加上 PROMOTED_ONGOING）
+  - 这证明系统确实把通知提升为 Live Update；之前用 flags 判定失败是因为当时 appop 还是 ignore。
+- 参考 App 的做法：主应用 `com.spark.noticeflow` 通过同签名权限桥接控制伴生宿主 `com.linecorp.linemanth`（在 vivo 白名单里的包名），由伴生宿主发 promoted 通知；并在 UI 中引导用户开启全部权限。
+- 正式项目处理（V2）：主包仍为 `com.yfjm.islandsync`，负责同步、配对、媒体、主题、封面、选岛和所有业务；新增 `:vivo` 小包模块，只负责原子岛通信（白名单 `applicationId=com.example.liveupdatetest`，标签“岛际通 vivo 通信组件”）。主包通过 signature 级权限 `com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE` 把标题/歌手/进度/颜色/小封面作为 payload 发给小包，小包用标准 ProgressStyle + requestPromotedOngoing 发通知；点击和媒体按钮由 PendingIntent 回主包的 `VivoActionReceiver` 处理。两包必须同一签名证书。构建命令 `.\gradlew.bat :vivo:assembleDebug`，产物固定复制到 `out/岛际通-vivo通信组件.apk`。
+- vivo 通信组件安装后，需在 vivo 权限管理里为小包打开全部权限（常规通知、实时更新/原子岛、后台/自启动等），原子岛才会出现；主包“同步”页会显示 vivo 通信组件/通信权限状态。小包仅用于 vivo 设备，不代替正常主包公开发布。
+- 小包 UI（V3）：仍只保留“通信组件”单页，不搬同步/配对/媒体逻辑；但套用主包主题系统（Miuix/Material 两套皮肤、主题色、应用主题包、主题包导入、关闭遮罩），主题保存在小包自己的 SharedPreferences/filesDir，与主包独立。胶囊主题不进入小包。小包 versionCode 6。

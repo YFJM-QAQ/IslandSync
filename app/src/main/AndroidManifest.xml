@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- ===== 网络 ===== -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- WiFi 组播锁：没它组播包会被网卡直接过滤，而且不报错 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- Android 16 引入 / 17 强制的 Local Network Protection。
+         没有它，访问 192.168.x.x 会 sendto EPERM，而 INTERNET / netpolicy 全部正常，极难排查。 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <!-- 「附近的设备」组：Android 13+ 的 NEARBY_WIFI_DEVICES。
+         声明它之后，系统权限页才会出现「附近的设备 / 本地网络」这一项，用户才点得到。 -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+
+    <!-- ===== 前台服务 ===== -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- ===== 通知 / 岛 ===== -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 16+ 的 Live Updates：没有它 setRequestPromotedOngoing 不生效。
+         protectionLevel = normal|appop，安装即授予。 -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- 自绘胶囊：特殊权限，必须用户手动授权「显示在其他应用上层」 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- vivo 通信分包的签名桥接权限：只有同签发证书的主包/小包能用 -->
+    <permission
+        android:name="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE" />
+
+    <queries>
+        <package android:name="com.example.liveupdatetest" />
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.IslandSync">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.IslandSync"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 岛点击入口：用广播而不是 Activity。
+             Activity 方案 finish() 后会把任务栈里的 MainActivity 顶回前台（= 顺手打开了 App），
+             广播没有界面、不进任务栈，用户只会看到「岛消失 + 胶囊展开」。 -->
+        <receiver
+            android:name=".service.IslandTapReceiver"
+            android:exported="false" />
+
+        <!-- 通知/岛上的媒体按钮 → ota 反向控制 -->
+        <receiver
+            android:name=".service.MediaActionReceiver"
+            android:exported="false" />
+
+        <!-- vivo 分包回传点击/媒体按钮：signature 权限保护 -->
+        <receiver
+            android:name=".service.VivoActionReceiver"
+            android:exported="true"
+            android:permission="com.yfjm.islandsync.permission.VIVO_COMPANION_BRIDGE" />
+
+        <!-- foregroundServiceType=connectedDevice：跨设备连接语义，
+             且没有 Android 15 上 dataSync 的每日 6 小时配额限制
+             stopWithTask=false：从最近任务划掉 App 时不连带杀掉服务 -->
+        <service
+            android:name=".service.SyncService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- 媒体采集的权限载体：需要用户在「通知使用权」里手动授权。
+             授权后系统会 bind 这个服务，我们在 onListenerConnected 里启动 MediaCollector。 -->
+        <service
+            android:name=".service.IslandNotificationListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>
