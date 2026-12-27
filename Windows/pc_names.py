@@ -15,9 +15,12 @@ def _table_path():
         if os.path.exists(p):
             return p
     here = os.path.dirname(os.path.abspath(__file__))
-    p = os.path.join(here, "app", "src", "main", "assets", "device_models.tsv")
-    if os.path.exists(p):
-        return p
+    for candidate in (
+        os.path.join(here, "device_models.tsv"),
+        os.path.join(here, "..", "Android", "app", "src", "main", "assets", "device_models.tsv"),
+    ):
+        if os.path.exists(candidate):
+            return candidate
     return None
 
 

@@ -226,7 +226,7 @@ class MusicPCUI:
         root.configure(bg=BG)
         try:
             base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-            icon_path = os.path.join(base, "design", "icon.ico")
+            icon_path = os.path.join(base, "icon.ico")
             if os.path.exists(icon_path):
                 root.iconbitmap(icon_path)
         except Exception:
