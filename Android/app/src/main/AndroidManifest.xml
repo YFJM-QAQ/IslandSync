@@ -88,6 +88,20 @@
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- 可选的无障碍保活服务：仅用于提高进程后台存活率，不读取屏幕内容。 -->
+        <service
+            android:name=".service.KeepAliveAccessibilityService"
+            android:label="@string/accessibility_service_label"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <!-- 媒体采集的权限载体：需要用户在「通知使用权」里手动授权。
              授权后系统会 bind 这个服务，我们在 onListenerConnected 里启动 MediaCollector。 -->
         <service

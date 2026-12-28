@@ -417,6 +417,25 @@ private fun SetupPage(
         Button(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
             Text("打开应用权限设置")
         }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = {
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("开启无障碍保活")
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "无障碍仅用于保持后台运行，不读取屏幕内容，也不会操作其他应用。",
+            fontSize = 11.sp,
+            color = colors.onSurfaceSecondary,
+        )
     }
     Spacer(Modifier.height(16.dp))
 

@@ -25,8 +25,8 @@ android {
         minSdk = 26
         targetSdk = 37
         // 保持同签名覆盖升级：保留 UID 与已授权限。
-        versionCode = 11
-        versionName = "1.0.0"
+        versionCode = 12
+        versionName = "1.0.1"
     }
 
     signingConfigs {

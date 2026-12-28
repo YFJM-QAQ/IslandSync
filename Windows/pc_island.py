@@ -286,6 +286,19 @@ class IslandSyncPC:
             self._rebuild_network()
         return True
 
+    def leave_room(self):
+        """让本机退出房间：清除房间密钥、配对记录、房间设备和收到的岛。"""
+        self.security.clear_room()
+        self.peers.clear()
+        for model in [m for m in self.objects if m != self.model]:
+            self.objects.pop(model, None)
+        for key in [k for k in self.covers if not k.startswith(self.model + ":")]:
+            self.covers.pop(key, None)
+        self._cover_asked.clear()
+        self._cover_denied.clear()
+        self._put_buf.clear()
+        self.on_event("refresh")
+
     def clear_remote(self):
         count = 0
         for model in [m for m in self.objects if m != self.model]:
