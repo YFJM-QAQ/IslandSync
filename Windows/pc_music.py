@@ -384,6 +384,9 @@ class MusicPCUI:
 
         section_title(p, "目前房间内设备")
         _, body = make_card(p)
+        self.room_state_var = tk.StringVar(value="")
+        tk.Label(body, textvariable=self.room_state_var, bg=CARD, fg=SUBTEXT,
+                 font=font(9), anchor="w").pack(fill="x", pady=(0, 6))
         self.room_tree = ttk.Treeview(body, columns=("dot", "name", "detail"), show="", height=3)
         self.room_tree.column("dot", width=26, anchor="center", stretch=False)
         self.room_tree.column("name", width=240, anchor="w")
@@ -391,6 +394,8 @@ class MusicPCUI:
         self.room_tree.tag_configure("offline", foreground=SUBTEXT)
         self.room_tree.configure(style="Island.Treeview")
         self.room_tree.pack(fill="x")
+        self.clear_room_btn = flat_button(body, "清空房间", self.clear_room)
+        self.clear_room_btn.pack(fill="x", pady=(10, 0))
 
     def _build_settings_page(self):
         p = self.page_settings.inner
@@ -754,7 +759,9 @@ class MusicPCUI:
                 self.peer_empty.pack(fill="x", pady=2)
 
         # ---- “连接”页：目前房间内设备（本机 + 已能解密的房间成员） ----
-        room_rows = [c.model] + peer_models
+        in_room = c.security.has_room()
+        self.room_state_var.set("当前在房间中" if in_room else "当前不在房间中，配对后会自动加入")
+        room_rows = ([c.model] + peer_models) if in_room else []
         for idx, model in enumerate(room_rows):
             if model == c.model:
                 vals = ("●", f"{display_name(model, c.name)}（本机）", f"{model} · 本机")
@@ -775,6 +782,7 @@ class MusicPCUI:
         for iid in list(self.room_tree.get_children()):
             if iid not in room_rows:
                 self.room_tree.delete(iid)
+        self.clear_room_btn.configure(state="normal" if in_room else "disabled")
 
         self._update_checks()
 
@@ -820,6 +828,30 @@ class MusicPCUI:
             return
         ok = self.watcher.control(action)
         self._log(f"本地 {action} → {'成功' if ok else '失败'}")
+
+    def clear_room(self):
+        if not self.client.security.has_room():
+            self._log("当前不在房间中")
+            return
+        ok = messagebox.askyesno(
+            "清空房间",
+            "确定要让本机退出当前房间吗？\n\n会清除本机的房间密钥、配对记录和房间设备列表，之后需要重新配对才能继续同步。其他设备上的旧房间信息不会被远程清除。",
+            parent=self.root,
+        )
+        if not ok:
+            return
+        try:
+            if self.pairing_window is not None and self.pairing_window.top.winfo_exists():
+                self.pairing_window.close()
+        except Exception:
+            pass
+        self.pairing_window = None
+        try:
+            self.client.leave_room()
+            self._log("已退出房间：房间密钥、配对记录和房间设备已清空")
+            self._refresh()
+        except Exception as e:
+            self._log(f"清空房间失败: {e}")
 
     def open_pairing(self):
         try:

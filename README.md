@@ -9,7 +9,7 @@
 
 IslandSync is a cross-device media control synchronization tool: Android phones and Windows PCs automatically discover each other on the same local network, place the media currently playing on each device into an "island" for synchronized display, and support remote previous-track, pause, and resume playback.
 
-> Current version: app version `1.0.0`, protocol version `2.0`. Currently only Android and Windows PC are supported.
+> Current version: app version `1.0.1`, protocol version `2.0`. Currently only Android and Windows PC are supported.
 
 ---
 
@@ -21,6 +21,7 @@ IslandSync is a cross-device media control synchronization tool: Android phones 
 - **Remote control**: previous, play/pause, and next on another device
 - **Multiple devices**: each device broadcasts only its own media island; display devices only show it, without loops
 - **Self-drawn capsule**: floating capsule at the top/bottom, supporting swipe gestures to switch devices and media islands
+- **Accessibility keep-alive (optional)**: manually enable accessibility keep-alive in the Settings page to improve background survival only; it does not read screen content, perform gestures, or operate other apps
 - **System island adaptation**: Android attempts to use system island control suites; support varies by OEM
 - **Two UI styles**: Miuix / Material
 - **Theme system**:
@@ -46,7 +47,7 @@ Other Android 16+ systems are theoretically supported.
 
 Current builds:
 
-- Android standard main APK: `IslandSync-1.0.0.apk` (`com.yfjm.islandsync`)
+- Android standard main APK: `IslandSync-1.0.1.apk` (`com.yfjm.islandsync`)
 - Android vivo atomic island companion: `IslandSync-vivo-companion.apk` (`com.example.liveupdatetest`, only handles vivo promoted notifications)
 - Windows PC: `IslandSyncPC.exe`
 
@@ -67,10 +68,13 @@ Requires Android 8.0+ (minSdk 26); Android 16.0+ recommended.
 5. On both devices, open "Connect" → "Search devices / Pair" and select each other from the list
 6. Verify the 6-digit code shown on both devices and tap "Confirm pairing" on each
 7. Play media in any music/video app and the capsule will appear
+8. Optional: if the system frequently kills background apps, open Settings → Permission status and tap "开启无障碍保活", then enable "岛际通无障碍保活" in the system accessibility settings
+
+> Accessibility keep-alive is off by default and fully optional. It does not read screen content, perform gestures, or operate other apps; the app works normally without it, and background survival is controlled by the system scheduler.
 
 ### vivo Atomic Island
 
-1. Install the main app `IslandSync-1.0.0.apk`
+1. Install the main app `IslandSync-1.0.1.apk`
 2. Then install `IslandSync-vivo-companion.apk` (must be signed with the same certificate as the main app; the companion only handles atomic island communication; its UI is a single communication page using the same Miuix/Material skin as the main app)
 3. Open "IslandSync vivo companion" and go to app permission settings; enable all vivo permissions including notifications, live updates/atomic island, background activity and autostart
 4. The companion's "Theme" can independently select UI style, app theme, and turn off masks (Material style also has theme color); it supports importing app theme packs, but does not include capsule themes
@@ -157,8 +161,8 @@ After packaging, copy the APK/PC exe to `out/`.
 Current `app/build.gradle.kts`:
 
 - `applicationId = com.yfjm.islandsync`
-- `versionCode = 11`
-- `versionName = "1.0.0"`
+- `versionCode = 14`
+- `versionName = "1.0.1"`
 - `minSdk = 26`, `targetSdk = 37`
 
 ### PC Client
@@ -204,7 +208,7 @@ IslandSync/
 │   │           │   ├── core/              Protocol, object store, media content model
 │   │           │   ├── net/               UDP multicast link
 │   │           │   ├── sec/               Pairing and encryption
-│   │           │   ├── service/           Foreground service, notification listener, action receivers
+│   │           │   ├── service/           Foreground service, notification listener, action receivers, accessibility keep-alive
 │   │           │   ├── ui/                Home, themes, capsule overlay, island notifications
 │   │           │   └── vivo/              vivo companion bridge on the main-app side
 │   │           ├── keepRules/
@@ -247,7 +251,7 @@ Main modules of the Android main app (`Android/app/src/main/java/com/yfjm/island
 
 - `core/`: protocol, object store, media content model
 - `collect/`: Android media collection
-- `service/`: multicast service, notification listener
+- `service/`: multicast service, notification listener, accessibility keep-alive
 - `net/`: UDP multicast link
 - `ui/`: home, themes, capsule overlay, preview
 - `vivo/`: vivo companion bridge on the main-app side
@@ -266,6 +270,7 @@ Main modules of the Android main app (`Android/app/src/main/java/com/yfjm/island
 - Capsule themes only affect the self-drawn capsule; system island appearance is controlled by the system
 - Multicast may occasionally drop packets, so a full snapshot is broadcast every 2 seconds for self-healing; not suitable for extremely low-latency scenarios
 - The PC client relies on Windows 11 SMTC; other Windows versions or non-SMTC players may not be captured
+- Accessibility keep-alive is an optional feature that must be manually enabled by the user in the system accessibility settings; without it, background survival depends on the system scheduler
 
 ---
 

@@ -94,6 +94,16 @@ class SecurityStore:
             self.room_key = key
             self.save_room_key()
 
+    def clear_room(self):
+        """退出房间：清除内存与磁盘中的房间密钥，并清空配对记录。"""
+        self.room_key = None
+        self.pairs.clear()
+        self._save()
+        try:
+            os.remove(ROOM_FILE)
+        except FileNotFoundError:
+            pass
+
     def save_room_key(self):
         if self.room_key:
             with open(ROOM_FILE, "wb") as f:

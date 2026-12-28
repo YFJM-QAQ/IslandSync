@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -44,6 +45,7 @@ import com.yfjm.islandsync.core.IslandEngine
 import com.yfjm.islandsync.core.PlatformInfo
 import com.yfjm.islandsync.core.RuntimeFlags
 import com.yfjm.islandsync.service.IslandNotificationListener
+import com.yfjm.islandsync.service.isKeepAliveAccessibilityEnabled
 import com.yfjm.islandsync.vivo.VivoCompanionBridge
 import com.yfjm.islandsync.ui.DeviceNames
 import com.yfjm.islandsync.ui.PeerUi
@@ -60,6 +62,103 @@ import kotlinx.coroutines.withContext
  * 只做三件事：展示设备与状态、改组播参数、管理通知转发白名单。
  */
 class MainActivity : ComponentActivity() {
+
+    private companion object {
+        const val PERM_STEP_NOTIFICATION = 0
+        const val PERM_STEP_NETWORK = 1
+        const val PERM_STEP_OVERLAY = 2
+        const val PERM_STEP_LISTENER = 3
+        const val PERM_STEP_DONE = 4
+    }
+
+    private var permissionFlowRunning = false
+    private var nextPermissionStep = PERM_STEP_DONE
+
+    // 首次启动的授权流程必须一步完成后，再触发下一步；
+    // 之前在同一次 onCreate 里同时 startActivity + 两次 requestPermissions，
+    // 多个系统界面互相覆盖，通知权限弹窗经常不会出现。
+    private val permissionRequestLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        advancePermissionFlow()
+    }
+
+    private val settingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        advancePermissionFlow()
+    }
+
+    private fun startPermissionFlow() {
+        if (permissionFlowRunning) return
+        permissionFlowRunning = true
+        nextPermissionStep = PERM_STEP_NOTIFICATION
+        advancePermissionFlow()
+    }
+
+    private fun advancePermissionFlow() {
+        if (!permissionFlowRunning) return
+        while (nextPermissionStep < PERM_STEP_DONE) {
+            val step = nextPermissionStep
+            nextPermissionStep++
+            when (step) {
+                PERM_STEP_NOTIFICATION -> {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                    ) {
+                        permissionRequestLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                        return
+                    }
+                }
+
+                PERM_STEP_NETWORK -> {
+                    val netPerms = mutableListOf<String>()
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        netPerms += Manifest.permission.NEARBY_WIFI_DEVICES
+                    }
+                    if (Build.VERSION.SDK_INT >= 37) {
+                        netPerms += "android.permission.ACCESS_LOCAL_NETWORK"
+                    }
+                    val missing = netPerms.filter {
+                        checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing.isNotEmpty()) {
+                        permissionRequestLauncher.launch(missing.toTypedArray())
+                        return
+                    }
+                }
+
+                PERM_STEP_OVERLAY -> {
+                    if (!Settings.canDrawOverlays(this)) {
+                        val launched = runCatching {
+                            settingsLauncher.launch(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName"),
+                                )
+                            )
+                        }.onFailure {
+                            Log.w(SyncHub.TAG, "打开悬浮窗设置失败: ${it.message}")
+                        }.isSuccess
+                        if (launched) return
+                    }
+                }
+
+                PERM_STEP_LISTENER -> {
+                    if (!hasNotificationAccess()) {
+                        val launched = runCatching {
+                            settingsLauncher.launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        }.onFailure {
+                            Log.w(SyncHub.TAG, "打开通知使用权设置失败: ${it.message}")
+                        }.isSuccess
+                        if (launched) return
+                    }
+                }
+            }
+        }
+        permissionFlowRunning = false
+    }
 
     private fun hasNotificationAccess(): Boolean {
         val enabled = Settings.Secure.getString(
@@ -95,38 +194,7 @@ class MainActivity : ComponentActivity() {
         SyncHub.ensureStarted(this)
         Log.i(SyncHub.TAG, "本机名称：" + com.yfjm.islandsync.ui.DeviceNames.of(SyncHub.myModel) + " / model=" + SyncHub.myModel)
 
-        // 悬浮窗权限
-        if (!Settings.canDrawOverlays(this)) {
-            runCatching {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName"),
-                    )
-                )
-            }.onFailure { Log.w(SyncHub.TAG, "打开悬浮窗设置失败: ${it.message}") }
-        }
-
-        // 附近设备 / 本地网络
-        // Android 16 的本地网络保护仍走 NEARBY_WIFI_DEVICES；ACCESS_LOCAL_NETWORK 从 Android 17 (API 37) 才生效
-        val netPerms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 33) netPerms += Manifest.permission.NEARBY_WIFI_DEVICES
-        if (Build.VERSION.SDK_INT >= 37) netPerms += "android.permission.ACCESS_LOCAL_NETWORK"
-        val missingNet = netPerms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missingNet.isNotEmpty()) requestPermissions(missingNet.toTypedArray(), 1002)
-
-        // 通知权限
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1003)
-        }
-
-        // 通知使用权
-        if (!hasNotificationAccess()) {
-            runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-                .onFailure { Log.w(SyncHub.TAG, "打开通知使用权设置失败: ${it.message}") }
-        }
+        startPermissionFlow()
 
         // 调试入口：adb --ez quit true → 走和「退出运行」按钮一样的路径
         if (intent?.getBooleanExtra("quit", false) == true) {
@@ -217,6 +285,7 @@ class MainActivity : ComponentActivity() {
                     } else false),
                     "电池不受限制" to (getSystemService(android.os.PowerManager::class.java)
                         ?.isIgnoringBatteryOptimizations(packageName) ?: false),
+                    "无障碍保活（可选）" to isKeepAliveAccessibilityEnabled(this@MainActivity),
                 )
                 if (vivoNative) {
                     base.filterNot { it.first == "通知提升（实时更新）" } + listOf(

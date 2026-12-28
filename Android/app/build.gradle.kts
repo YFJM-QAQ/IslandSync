@@ -22,8 +22,8 @@ android {
         applicationId = "com.yfjm.islandsync"
         minSdk = 26
         targetSdk = 37
-        versionCode = 11
-        versionName = "1.0.0"
+        versionCode = 14
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

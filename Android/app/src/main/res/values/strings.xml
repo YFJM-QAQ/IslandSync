@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">岛际通</string>
+    <string name="accessibility_service_label">岛际通无障碍保活</string>
+    <string name="accessibility_service_description">仅用于保持岛际通后台服务运行；不读取屏幕内容，不执行手势，也不会操作其它应用。</string>
 </resources>
