@@ -34,6 +34,7 @@ object VivoCompanionBridge {
     const val KEY_TITLE = "title"
     const val KEY_ARTIST = "artist"
     const val KEY_PROGRESS = "progress"
+    const val KEY_LYRIC = "lyric"
     const val KEY_PLAYING = "playing"
     const val KEY_COLOR = "color"
     const val KEY_COVER = "cover"

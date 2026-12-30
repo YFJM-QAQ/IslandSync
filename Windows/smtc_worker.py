@@ -84,7 +84,8 @@ def main():
                 except OSError:
                     cover = None
             pub.show(msg.get("title", ""), msg.get("artist", ""),
-                     cover, bool(msg.get("playing", True)), msg.get("album"))
+                     cover, bool(msg.get("playing", True)), msg.get("album"),
+                     lyric=msg.get("lyric"))
         elif cmd == "clear":
             pub.clear()
         elif cmd == "quit":

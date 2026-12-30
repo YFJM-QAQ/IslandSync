@@ -12,8 +12,9 @@ Win11 会把所有"向系统汇报媒体"的播放器统一收进 SMTC：
   w.control("pause")      # play / pause / toggle / next / prev / stop / seek
   w.current()             # 最近一次读到的媒体信息
 
-on_change(title, artist, album, dur_ms, pos_ms, playing, app_id, cover_bytes|None)
+on_change(title, artist, album, dur_ms, pos_ms, playing, app_id, cover_bytes|None, pos_at_ms)
   —— 换歌或进度百分比变化时回调；没有媒体在播时回调 title=None
+  —— pos_ms 是采样位置，pos_at_ms 是该位置对应的采样时刻（Unix 毫秒，NTP 授时后跨设备可比）
 
 依赖：
   pip install winrt-runtime winrt-Windows.Media.Control \
@@ -23,8 +24,12 @@ on_change(title, artist, album, dur_ms, pos_ms, playing, app_id, cover_bytes|Non
 
 import asyncio
 import datetime
+import os
+import sys
 import threading
 import time
+
+from pc_netease import NeteaseTimeline
 
 try:
     from winrt.windows.media.control import (
@@ -50,7 +55,9 @@ class SmtcWatcher:
         self._session = None
         self._last_key = None
         self._last_pct = -1
+        self._last_pos_ms = -1
         self._current = None
+        self._netease = None
 
     # ---------------- 生命周期 ----------------
     def start(self) -> bool:
@@ -63,6 +70,13 @@ class SmtcWatcher:
 
     def stop(self):
         self._stop = True
+        nt = self._netease
+        self._netease = None
+        if nt is not None:
+            try:
+                nt.stop()
+            except Exception:
+                pass
 
     def _thread_main(self):
         try:
@@ -93,8 +107,9 @@ class SmtcWatcher:
                     if self._last_key is not None:
                         self._last_key = None
                         self._last_pct = -1
+                        self._last_pos_ms = -1
                         self._current = None
-                        self.on_change(None, None, None, 0, 0, False, None, None)
+                        self.on_change(None, None, None, 0, 0, False, None, None, 0)
                 else:
                     await self._poll(s)
             except Exception as e:
@@ -103,10 +118,20 @@ class SmtcWatcher:
 
     @staticmethod
     def _is_ours(session) -> bool:
-        """判断这条会话是不是我们自己发布的（AUMID 以 IslandSync 开头，或旧版 python）"""
+        """判断这条会话是不是我们自己发布的（打包 exe / python / 中文 exe 名）"""
         try:
-            sid = (session.source_app_user_model_id or "").lower()
-            return sid.startswith("python") or sid.startswith("islandsync")
+            sid = (session.source_app_user_model_id or "").lower().strip()
+            if not sid:
+                return False
+            if sid.startswith("python") or sid.startswith("islandsync") or sid.startswith("岛际通"):
+                return True
+            try:
+                me = os.path.basename(sys.executable).lower()
+                if me and sid == me:
+                    return True
+            except Exception:
+                pass
+            return False
         except Exception:
             return False
 
@@ -130,19 +155,10 @@ class SmtcWatcher:
             if self._last_key is not None:
                 self._last_key = None
                 self._last_pct = -1
+                self._last_pos_ms = -1
                 self._current = None
-                self.on_change(None, None, None, 0, 0, False, None, None)
+                self.on_change(None, None, None, 0, 0, False, None, None, 0)
             return
-
-        dur_ms = 0
-        pos_ms = 0
-        tl = session.get_timeline_properties()
-        if tl is not None:
-            try:
-                dur_ms = int(tl.end_time.total_seconds() * 1000)
-                pos_ms = int(tl.position.total_seconds() * 1000)
-            except Exception:
-                pass
 
         app_id = ""
         try:
@@ -150,20 +166,69 @@ class SmtcWatcher:
         except Exception:
             pass
 
+        now_ms = int(time.time() * 1000)
+        dur_ms = 0
+        pos_ms = 0
+        pos_at_ms = now_ms
+        tl = session.get_timeline_properties()
+        if tl is not None:
+            try:
+                end_ms = int(tl.end_time.total_seconds() * 1000)
+                raw_pos_ms = int(tl.position.total_seconds() * 1000)
+                if end_ms > 0 and 0 <= raw_pos_ms <= end_ms + 2000:
+                    dur_ms = end_ms
+                    pos_ms = raw_pos_ms
+                    lu_ms = 0
+                    try:
+                        lu = getattr(tl, "last_updated_time", None)
+                        if lu is not None and getattr(lu, "year", 0) >= 2000:
+                            lu_ms = int(lu.timestamp() * 1000)
+                    except Exception:
+                        lu_ms = 0
+                    # 有效时间轴：按 last_updated_time 外推，position 只在该时刻有效
+                    if playing:
+                        base_ms = lu_ms if 0 < lu_ms <= now_ms + 5000 else now_ms
+                        pos_ms = min(dur_ms, raw_pos_ms + max(0, now_ms - base_ms))
+                    # posAt 使用本次采样时刻，pos 是采样时刻的估算位置
+                    pos_at_ms = now_ms
+            except Exception:
+                pass
+
+        # 网易云 PC 3.x 的 SMTC 时间轴恒为 0：用只读 cloudmusic.elog 兜底
+        if dur_ms <= 0 and self._is_netease(app_id):
+            if self._netease is None:
+                self._netease = NeteaseTimeline(self.on_log)
+            det = self._netease.read(title=title, artist=artist)
+            if det:
+                dur_ms = det["dur_ms"]
+                pos_ms = det["pos_ms"]
+                pos_at_ms = det["pos_at_ms"]
+                playing = bool(det["playing"])
+
+        pct = (pos_ms * 100 // dur_ms) if dur_ms > 0 else 0
         key = (title, artist, playing, dur_ms)
         song_changed = (key != self._last_key)
-        pct = (pos_ms * 100 // dur_ms) if dur_ms > 0 else 0
+        # 关键：不能只用整数百分比变化触发回调。
+        # 长歌曲 1% 可持续数秒，必须让外推后的毫秒位置变化也触发更新，
+        # 这样 PC 显示和 content.pos/posAt 才是连续推进的。
+        pos_changed = (pos_ms != self._last_pos_ms and abs(pos_ms - self._last_pos_ms) >= 100)
 
-        if song_changed or pct != self._last_pct:
+        if song_changed or pct != self._last_pct or pos_changed:
             cover = await self._read_cover(props) if song_changed else None
             self._last_key = key
             self._last_pct = pct
+            self._last_pos_ms = pos_ms
             self._current = {
                 "title": title, "artist": artist, "album": album,
-                "dur_ms": dur_ms, "pos_ms": pos_ms, "playing": playing,
-                "app_id": app_id, "cover": cover,
+                "dur_ms": dur_ms, "pos_ms": pos_ms, "pos_at_ms": pos_at_ms,
+                "playing": playing, "app_id": app_id, "cover": cover,
             }
-            self.on_change(title, artist, album, dur_ms, pos_ms, playing, app_id, cover)
+            self.on_change(title, artist, album, dur_ms, pos_ms, playing, app_id, cover, pos_at_ms)
+
+    @staticmethod
+    def _is_netease(app_id) -> bool:
+        sid = str(app_id or "").lower()
+        return "cloudmusic" in sid or "netease" in sid
 
     async def _read_cover(self, props):
         try:
@@ -228,13 +293,13 @@ if __name__ == "__main__":
               "winrt-Windows.Foundation.Collections winrt-Windows.Storage.Streams")
         raise SystemExit(1)
 
-    def on_change(title, artist, album, dur, pos, playing, app, cover):
+    def on_change(title, artist, album, dur, pos, playing, app, cover, pos_at=0):
         if title is None:
             print("[静默] 没有媒体在播")
             return
         cov = f"{len(cover)}B" if cover else "-"
         print(f"[{time.strftime('%H:%M:%S')}] {title} - {artist} | {pos//1000}/{dur//1000}s "
-              f"| {'PLAYING' if playing else 'PAUSED'} | {app} | cover={cov}")
+              f"| {'PLAYING' if playing else 'PAUSED'} | {app} | posAt={pos_at} | cover={cov}")
 
     w = SmtcWatcher(on_change=on_change, on_log=print)
     print("SMTC 监听中…（Ctrl+C 退出）")

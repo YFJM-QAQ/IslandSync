@@ -47,11 +47,12 @@ final class VivoCapsuleBuilder {
         if (payload == null) return;
         String title = payload.getString("title", "岛");
         String artist = payload.getString("artist", "");
+        String lyric = payload.getString("lyric", "");
         int progress = Math.max(0, Math.min(100, payload.getInt("progress", 0)));
         boolean playing = payload.getBoolean("playing", true);
         int color = payload.getInt("color", 0xFF7CE0A0);
         byte[] cover = payload.getByteArray("cover");
-        Notification n = build(context, title, artist, progress, playing, color, cover);
+        Notification n = build(context, title, artist, lyric, progress, playing, color, cover);
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         ensureChannel(context);
@@ -63,6 +64,7 @@ final class VivoCapsuleBuilder {
                 context,
                 "岛际通 vivo 通信测试",
                 "由 vivo 通信组件发出",
+                "",
                 42,
                 true,
                 0xFF3F8CFF,
@@ -83,24 +85,29 @@ final class VivoCapsuleBuilder {
             Context context,
             String title,
             String artist,
+            String lyric,
             int progress,
             boolean playing,
             int color,
             byte[] coverBytes
     ) {
         PendingIntent tap = actionPendingIntent(context, 100, "tap", null);
+        String contentText = (lyric != null && !lyric.isEmpty()) ? lyric : artist;
         Notification.Builder b = new Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(playing
                         ? android.R.drawable.ic_media_pause
                         : android.R.drawable.ic_media_play)
                 .setContentTitle(title)
-                .setContentText(artist)
+                .setContentText(contentText)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(tap)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setColor(color);
+        if (lyric != null && !lyric.isEmpty() && artist != null && !artist.isEmpty()) {
+            b.setSubText(artist);
+        }
 
         if (coverBytes != null && coverBytes.length > 0) {
             Bitmap cover = BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.length);

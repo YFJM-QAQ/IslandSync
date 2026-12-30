@@ -29,11 +29,8 @@ object IslandActions {
             SyncHub.log("$source → 本机 $action")
             return
         }
-        val env = Protocol.ota(model, o.eid, action)
         scope.launch {
-            SyncHub.unicast(model, env)
-                .onSuccess { SyncHub.log("$source → ota $action 已发出") }
-                .onFailure { SyncHub.log("$source → ota $action 失败: ${it.message}") }
+            SyncHub.sendOta(model, o.eid, action, source = source)
         }
     }
 }

@@ -85,10 +85,10 @@ class SessionWorker:
                 self.on_log(f"worker 写入失败: {e}")
                 return False
 
-    def show(self, title, artist, playing, cover_path=None, album=None):
+    def show(self, title, artist, playing, cover_path=None, album=None, lyric=None):
         return self._send({"cmd": "show", "title": title, "artist": artist,
                            "playing": bool(playing), "cover_path": cover_path,
-                           "album": album})
+                           "album": album, "lyric": lyric})
 
     def clear(self):
         return self._send({"cmd": "clear"})

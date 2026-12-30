@@ -9,9 +9,11 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.yfjm.islandsync.service.IslandNotificationListener
 import com.yfjm.islandsync.SyncHub
+import com.yfjm.islandsync.core.LyricsService
 import com.yfjm.islandsync.core.MediaContent
 import com.yfjm.islandsync.core.Protocol
 import com.yfjm.islandsync.ui.IslandController
@@ -52,6 +54,8 @@ class MediaCollector(private val context: Context) {
     /** 节流表 */
     private var lastAllAt = 0L
     private var pendingAll = false
+    /** 包名 → 当前歌曲 key：切歌时触发一次歌词拉取 */
+    private val lyricKeyByPackage = mutableMapOf<String, String>()
 
     private var running = false
     private var tick = 0
@@ -104,10 +108,26 @@ class MediaCollector(private val context: Context) {
                 ?: c.packageName
 
             val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
-            val progress = progressPercent(md, c.playbackState)
             val durMs = md.getLong(MediaMetadata.METADATA_KEY_DURATION)
-            // 百分比由发送端提供；**位置(pos)不发** —— 时间交给接收端按墙钟自己走
-            val content = MediaContent(title, artist, progress, playing, 0L, durMs).encode()
+            val posMs = currentPositionMs(md, c.playbackState)
+            val posAtMs = System.currentTimeMillis()
+            val progress = if (durMs > 0L) {
+                ((posMs * 100L) / durMs).toInt().coerceIn(0, 100)
+            } else {
+                if (playing) 50 else 0
+            }
+            // 百分比仍发给旧端；新端用毫秒 pos + posAt 本地推算
+            val mediaContent = MediaContent(
+                title, artist, progress, playing, posMs, durMs, posAtMs,
+            )
+            val content = mediaContent.encode()
+
+            // 本机播放源：切歌时异步拉歌词并落到本机独立 .lrc 文件
+            val lyricKey = "${mediaContent.title}|${mediaContent.artist}|${mediaContent.durationMs}"
+            if (lyricKeyByPackage[c.packageName] != lyricKey) {
+                lyricKeyByPackage[c.packageName] = lyricKey
+                LyricsService.fetchAsync(context, mediaContent)
+            }
 
             val model = SyncHub.myModel
             if (model.isEmpty()) return@forEach
@@ -309,9 +329,25 @@ class MediaCollector(private val context: Context) {
         emptyList()
     }
 
+    private fun currentPositionMs(md: MediaMetadata?, pb: PlaybackState?): Long {
+        val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        if (pb == null) return 0L
+        var pos = pb.position
+        if (pb.state == PlaybackState.STATE_PLAYING) {
+            val elapsed = SystemClock.elapsedRealtime() - pb.lastPositionUpdateTime
+            if (elapsed > 0L) {
+                val speed = if (pb.playbackSpeed > 0f) pb.playbackSpeed else 1f
+                pos += (elapsed * speed).toLong()
+            }
+        }
+        if (pos < 0L) pos = 0L
+        if (dur > 0L && pos > dur) pos = dur
+        return pos
+    }
+
     private fun progressPercent(md: MediaMetadata?, pb: PlaybackState?): Int {
         val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        val pos = pb?.position ?: 0L
+        val pos = currentPositionMs(md, pb)
         if (dur <= 0L) return if (pb?.state == PlaybackState.STATE_PLAYING) 50 else 0
         return ((pos * 100) / dur).toInt().coerceIn(0, 100)
     }

@@ -15,10 +15,11 @@ PAIR_PORT = 55557
 
 
 class PairingWindow:
-    def __init__(self, parent, security, model="PC", name="我的电脑"):
+    def __init__(self, parent, security, model="PC", name="我的电脑", on_success=None):
         self.security = security
         self.model = model
         self.name = name
+        self.on_success = on_success
         self.top = tk.Toplevel(parent)
         self.top.title("配对设备")
         self.top.geometry("430x520")
@@ -445,6 +446,11 @@ class PairingWindow:
         self.peer_confirmed = False
         self._pair_req_msg = None
         self._grant_msg = None
+        if callable(self.on_success):
+            try:
+                self.on_success(self.peer_model, self.peer_ip_addr, self.peer_name)
+            except Exception:
+                pass
 
     def cancel(self):
         if self.sid:

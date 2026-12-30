@@ -12,6 +12,9 @@ import android.os.Bundle
 import android.util.Log
 import com.yfjm.islandsync.R
 import com.yfjm.islandsync.SyncHub
+import com.yfjm.islandsync.core.LyricDoc
+import com.yfjm.islandsync.core.LyricStore
+import com.yfjm.islandsync.core.Lyrics
 import com.yfjm.islandsync.core.MediaContent
 import com.yfjm.islandsync.core.SyncObject
 import com.yfjm.islandsync.vivo.VivoCompanionBridge
@@ -141,7 +144,7 @@ class CapsuleNotifier(private val context: Context) {
 
         val title = media?.title ?: selected.content.ifEmpty { "岛" }
         val artist = media?.artist ?: ""
-        val progress = (media?.progress ?: 0).coerceIn(0, 100)
+        val progress = media?.currentProgressPercent() ?: 0
         val playing = media?.playing != false
         val key = "${selected.originDeviceId}_${selected.eid}_${selected.content.hashCode()}"
         val cover = if (key == cachedCoverKey) cachedCover else coverBitmap(selected)?.also {
@@ -170,6 +173,7 @@ class CapsuleNotifier(private val context: Context) {
         return Bundle().apply {
             putString(VivoCompanionBridge.KEY_TITLE, title)
             putString(VivoCompanionBridge.KEY_ARTIST, artist)
+            putString(VivoCompanionBridge.KEY_LYRIC, lyricLine(media))
             putInt(VivoCompanionBridge.KEY_PROGRESS, progress)
             putBoolean(VivoCompanionBridge.KEY_PLAYING, playing)
             putInt(VivoCompanionBridge.KEY_COLOR, theme)
@@ -275,6 +279,24 @@ class CapsuleNotifier(private val context: Context) {
     private var cachedCoverKey: String? = null
     private var cachedCover: android.graphics.Bitmap? = null
 
+    /** 当前歌词文档缓存（按歌 + 文件 mtime，避免每次通知重建都重新解析） */
+    private var cachedLyricKey: String? = null
+    private var cachedLyricMtime: Long = -1L
+    private var cachedLyricDoc: LyricDoc? = null
+
+    private fun lyricLine(media: MediaContent?): String {
+        if (media == null) return ""
+        val key = Lyrics.contentSongKey(media)
+        val file = LyricStore.file(context, media)
+        val mtime = if (file.exists()) file.lastModified() else -1L
+        if (key != cachedLyricKey || mtime != cachedLyricMtime) {
+            cachedLyricKey = key
+            cachedLyricMtime = mtime
+            cachedLyricDoc = LyricStore.read(context, media)?.let { Lyrics.parse(it) }
+        }
+        return Lyrics.findLine(cachedLyricDoc, media.currentPositionMs()).second?.text ?: ""
+    }
+
     private fun build(
         o: SyncObject,
         overridePos: Long = -1L,
@@ -286,12 +308,15 @@ class CapsuleNotifier(private val context: Context) {
                 // 时间：用本地时钟推算出来的位置
                 positionMs = if (overridePos >= 0) overridePos else it.positionMs,
                 durationMs = if (overrideDur >= 0) overrideDur else it.durationMs,
-                // 百分比：始终用发送端给的值，不本地推算
+                // 百分比：由 pos + posAt 本地推算
             )
         }
         val title = media?.title ?: o.content.ifEmpty { "岛" }
         val artist = media?.artist ?: ""
-        val progress = (media?.progress ?: 0).coerceIn(0, 100)
+        val artistLabel = artist.ifEmpty { o.model }
+        val lyric = lyricLine(media)
+        val progress = media?.currentProgressPercent() ?: 0
+        val progressPermille = media?.currentProgressPermille() ?: 0
         val playing = media?.playing != false
 
         // 点岛 → 广播（无界面、不进任务栈）→ 撤岛 + 展开自绘胶囊
@@ -310,7 +335,7 @@ class CapsuleNotifier(private val context: Context) {
         val theme: Int = themeCache[key]
             ?: if (cover != null) themeColor(cover).also { themeCache[key] = it }
             else DEFAULT_PROGRESS_COLOR
-        Log.i(TAG, "build: title=$title progress=$progress playing=$playing cover=${cover != null}")
+        Log.i(TAG, "build: title=$title progress=$progress permille=$progressPermille playing=$playing lyric='$lyric' cover=${cover != null}")
 
         val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(
@@ -330,7 +355,7 @@ class CapsuleNotifier(private val context: Context) {
                     )
                 },
             )
-            .setContentText(media?.artist?.ifEmpty { null } ?: o.model)
+            .setContentText(if (lyric.isNotBlank()) lyric else artistLabel)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(launch)
@@ -344,26 +369,30 @@ class CapsuleNotifier(private val context: Context) {
         }
 
         // 岛样式：只要有 ProgressStyle 就套（OS3 也有，之前被错误地跳过了）
+        // ProgressStyle 的最大进度 = 所有正长度 Segment 的总和；用 1000 而非 100，
+        // 让系统岛按 0.1% 更新，避免 1% 一跳。
+        val segMax = 1000
+        val segOn = progressPermille.coerceIn(1, segMax - 1)
         if (hasProgressStyle) {
             runCatching {
                 builder.setStyle(
                     Notification.ProgressStyle()
                         .setStyledByProgress(true)
-                        .setProgress(progress)
+                        .setProgress(progressPermille)
                         .addProgressSegment(
-                            Notification.ProgressStyle.Segment(progress.coerceAtLeast(1))
+                            Notification.ProgressStyle.Segment(segOn)
                                 .setColor(theme),
                         )
                         .addProgressSegment(
-                            Notification.ProgressStyle.Segment((100 - progress).coerceAtLeast(1))
+                            Notification.ProgressStyle.Segment(segMax - segOn)
                                 .setColor(0x33FFFFFF),
                         ),
                 )
             }
             // 传统进度兜底（部分模板只认这个）
-            builder.setProgress(100, progress, false)
+            builder.setProgress(segMax, progressPermille, false)
         } else {
-            builder.setProgress(100, progress, false)
+            builder.setProgress(segMax, progressPermille, false)
         }
 
         // promote：有 setter 就调；没有（OS3）靠 applyPromote 置标志位
@@ -380,11 +409,16 @@ class CapsuleNotifier(private val context: Context) {
                 .onFailure { Log.i(TAG, "shortCriticalText 不支持: ${it.javaClass.simpleName}") }
         }
 
+        if (lyric.isNotBlank()) {
+            // 系统岛/通知第二行显示歌词；原歌手信息降到第三行（subText）
+            runCatching { builder.setSubText(artistLabel) }
+        }
+
         // HyperOS 焦点通知协议（缺字段会导致模板解析失败、岛不显示）
         runCatching {
             builder.addExtras(
                 Bundle().apply {
-                    putString("miui.focus.param", focusParamJson(o, media, progress))
+                    putString("miui.focus.param", focusParamJson(o, media, progress, lyric))
                     putBoolean("miui.showAction", true)
                 },
             )
@@ -487,9 +521,11 @@ class CapsuleNotifier(private val context: Context) {
      *
      * scene 借用 "timer"：它是字段最全、渲染路径最稳的一类。
      */
-    private fun focusParamJson(o: SyncObject, media: MediaContent?, progress: Int): String {
+    private fun focusParamJson(o: SyncObject, media: MediaContent?, progress: Int, lyric: String = ""): String {
         val title = media?.title ?: o.content.ifEmpty { "岛" }
         val artist = media?.artist?.ifEmpty { null } ?: o.model
+        // Live Updates / 系统岛的正文行：优先显示歌词，没有歌词才回退歌手
+        val contentLine = if (lyric.isNotBlank()) lyric else artist
 
         val picInfo = JSONObject().apply {
             put("type", 2)
@@ -526,7 +562,7 @@ class CapsuleNotifier(private val context: Context) {
             put("protocol", 1)
             put("scene", "timer")
             put("ticker", title)
-            put("content", artist)
+            put("content", contentLine)
             put("enableFloat", false)
             put("updatable", true)
             put("param_v2", paramV2)
@@ -557,7 +593,7 @@ class CapsuleNotifier(private val context: Context) {
         const val DEFAULT_PROGRESS_COLOR = 0xFF7CE0A0.toInt()
 
         /** 同内容重复重建的最小间隔（防止系统把岛反复摘下挂上） */
-        const val REBUILD_MIN_MS = 1000L
+        const val REBUILD_MIN_MS = 500L
     }
 }
 

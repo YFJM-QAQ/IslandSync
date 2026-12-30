@@ -29,6 +29,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from pc_security import SecurityStore
+import pc_lyrics
 
 # ---------------- 协议常量 ----------------
 GROUP = "239.255.42.99"
@@ -36,12 +37,23 @@ PORT = 55556
 
 CMD_ALL, CMD_DEL = "all", "del"
 CMD_GET, CMD_PUT, CMD_OTA = "get", "put", "ota"
+CMD_WANT_LATEST, CMD_ACK = "want_latest", "ack"
+
+# 协议 2.1：all 4s 组播静默 → want_latest 单播兜底 + ack；ota reqId + ack + 去重
+PROTO_VERSION = 21
+FALLBACK_S = 4.0
+PREFERRED_S = 20.0
+WANT_RETRY_S = 1.0
+WANT_RENEW_S = 5.0
+ACK_RETRY_S = 0.3
+MAX_RETRIES = 2
+OTA_DEDUP_S = 30.0
 
 TYPES = {"media", "call", "notify", "nav", "timer"}
 PARTS = {"cover", "lyrics"}
 ACTIONS = {"play", "pause", "toggle", "next", "prev", "stop", "seek", "dismiss", "volume", "mute"}
 
-PEER_TIMEOUT_S = 8.0
+PEER_TIMEOUT_S = 12.0
 ALL_PERIOD_S = 2.0
 MAX_EVENTS = 16
 CHUNK = 1000          # base64 分片大小
@@ -53,7 +65,8 @@ DEFAULT_SETTINGS = {
     "short": "", "ver": 0,
     "group": GROUP, "timeout_s": PEER_TIMEOUT_S, "interval_s": ALL_PERIOD_S,
     "notify_on": True, "collect_on": True, "multicast_on": True,
-    "advanced_on": False, "dev_on": False,
+    "lyrics_on": False,
+    "advanced_on": False, "dev_on": False, "timeout_v12": False,
 }
 
 
@@ -87,8 +100,14 @@ def load_pc_settings():
     except (TypeError, ValueError):
         data["interval_s"] = ALL_PERIOD_S
 
-    for key in ("notify_on", "collect_on", "multicast_on", "advanced_on", "dev_on"):
+    for key in ("notify_on", "collect_on", "multicast_on", "lyrics_on", "advanced_on", "dev_on", "timeout_v12"):
         data[key] = bool(data.get(key, True if key in ("notify_on", "collect_on", "multicast_on") else False))
+
+    # 2.1 起默认离线超时从 8s 改为 12s：已有设置里若是旧的默认值 8s，自动迁移一次
+    if not data["timeout_v12"]:
+        if abs(data["timeout_s"] - 8.0) < 1e-6:
+            data["timeout_s"] = PEER_TIMEOUT_S
+        data["timeout_v12"] = True
 
     short = str(data.get("short") or "").lower()
     data["short"] = short if len(short) == 4 and all(c in "0123456789abcdef" for c in short) else ""
@@ -111,6 +130,43 @@ def save_pc_settings(settings):
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def current_position_ms(content, now=None):
+    """按 content 里的 pos + posAt 本地推算当前播放位置；兼容旧端 progress 百分比。"""
+    if not isinstance(content, dict):
+        return 0
+    try:
+        dur = max(0, int(content.get("dur", 0) or 0))
+        prog = max(0, min(100, int(content.get("progress", 0) or 0)))
+        base = max(0, int(content.get("pos", 0) or 0))
+        pos_at = int(content.get("posAt", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+    if dur <= 0:
+        return 0
+    base = min(base, dur)
+    # 旧发送端：没有 posAt，pos 可能为 0，退回整数百分比（不外推）
+    if pos_at <= 0:
+        if base == 0 and prog > 0:
+            return min(dur, dur * prog // 100)
+        return base
+    if not bool(content.get("playing", True)):
+        return base
+    now = now_ms() if now is None else int(now)
+    elapsed = max(0, now - pos_at)
+    return min(dur, base + elapsed)
+
+
+def format_progress_ms(content, now=None):
+    """列表展示用：有 dur 时显示 mm:ss / mm:ss，否则回退百分比。"""
+    if not isinstance(content, dict):
+        return "0%"
+    dur = int(content.get("dur", 0) or 0)
+    if dur <= 0:
+        return f"{int(content.get('progress', 0) or 0)}%"
+    pos = current_position_ms(content, now)
+    return f"{pos // 60000}:{(pos // 1000) % 60:02d} / {dur // 60000}:{(dur // 1000) % 60:02d}"
 
 
 class Island:
@@ -156,10 +212,19 @@ class IslandSyncPC:
         self.multicast_on = bool(settings.get("multicast_on", True))
 
         self.objects = {}          # model -> {eid: Island}
+        self._last_ver = {}        # model -> 已应用的最大 ver（2.1 重传去重）
         self.peers = {}            # model -> {"name","ip","seen"}
         self.covers = {}           # "model:eid" -> bytes
         self._cover_asked = {}     # "model:eid" -> 上次请求时间
         self._cover_denied = set()  # 对端回过 error 的（没有封面），别再问
+        # 歌词：每台设备自己保存 LRC 文件，通过 get/put parts:["lyrics"] 传输
+        self._lyrics_asked = {}
+        self._lyrics_denied = {}
+        self._lyrics_inflight = set()
+        self._lyrics_tried = {}
+        self._lyrics_lock = threading.Lock()
+        self._lyrics_reply_inflight = set()
+        self._pending_lyrics = {}
 
         self.my_eid = None
         self.my_content = None
@@ -176,6 +241,18 @@ class IslandSyncPC:
         self._net_gen = 0
         self._all_wake = threading.Event()
         self._put_buf = {}
+
+        # 2.1 可靠性：对端协议版本、单播优先租约、ACK 重试、ota 去重
+        self.peer_proto = {}
+        self._preferred_until = {}
+        self._last_mcast_all = {}
+        self._last_unicast_all = {}
+        self._last_want_sent = {}
+        self._pending_all = {}
+        self._pending_ota = {}
+        self._ota_seen = {}
+        self._ota_seq = 0
+        self._want_logged = set()
 
         self.sock, self._mreq = self._open_socket()
         self._start_threads()
@@ -223,6 +300,7 @@ class IslandSyncPC:
             return
         threading.Thread(target=self._recv_loop, args=(sock, gen), daemon=True).start()
         threading.Thread(target=self._all_loop, args=(gen,), daemon=True).start()
+        threading.Thread(target=self._reliability_loop, args=(gen,), daemon=True).start()
 
     def _rebuild_network(self):
         old = self.sock
@@ -261,8 +339,27 @@ class IslandSyncPC:
                     self.on_event("log", f"退出组播失败: {e}")
             self.multicast_on = False
         self.settings["multicast_on"] = self.multicast_on
+        # 组播开关是总开关：关闭时不保留任何单播兜底/重试状态
+        self._preferred_until.clear()
+        self._pending_all.clear()
+        self._pending_ota.clear()
+        self._last_want_sent.clear()
+        self._last_mcast_all.clear()
+        self._last_unicast_all.clear()
+        self._want_logged.clear()
         save_pc_settings(self.settings)
         return True
+
+    def register_peer(self, model, ip, name=""):
+        """配对成功后登记 peer，供 4s 单播兜底使用（不直接标记在线）。"""
+        if not model or not ip or model == self.model:
+            return
+        p = self.peers.setdefault(model, {"name": "", "ip": ip, "seen": 0})
+        p["ip"] = ip
+        if name:
+            p["name"] = name
+        self._last_mcast_all.setdefault(model, time.time())
+        self.on_event("refresh")
 
     def apply_settings(self, group=None, timeout_s=None, interval_s=None):
         restart = False
@@ -297,6 +394,16 @@ class IslandSyncPC:
         self._cover_asked.clear()
         self._cover_denied.clear()
         self._put_buf.clear()
+        self._last_ver.clear()
+        self.peer_proto.clear()
+        self._preferred_until.clear()
+        self._last_mcast_all.clear()
+        self._last_unicast_all.clear()
+        self._last_want_sent.clear()
+        self._pending_all.clear()
+        self._pending_ota.clear()
+        self._ota_seen.clear()
+        self._want_logged.clear()
         self.on_event("refresh")
 
     def clear_remote(self):
@@ -352,6 +459,9 @@ class IslandSyncPC:
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def _send_proto(self, env, ip=None):
+        if isinstance(env, dict) and "proto" not in env:
+            env = dict(env)
+            env["proto"] = PROTO_VERSION
         sealed = self.security.seal_room(self._json(env).decode("utf-8"))
         if sealed is None:
             return
@@ -381,6 +491,17 @@ class IslandSyncPC:
                 break
             self.send_all()
 
+    def _reliability_loop(self, gen):
+        """2.1：每 100ms 巡检 ACK 重试 / 4s 组播静默单播兜底（总开关关闭时不动）"""
+        while self.running and gen == self._net_gen:
+            time.sleep(0.1)
+            if not self.running or gen != self._net_gen:
+                break
+            try:
+                self._tick_reliability()
+            except Exception as e:
+                self.on_event("log", f"可靠层巡检失败: {e}")
+
     # ---------- 发 ----------
     def _next_ver(self):
         self.ver += 1
@@ -391,7 +512,7 @@ class IslandSyncPC:
             save_pc_settings(self.settings)
         return self.ver
 
-    def send_all(self):
+    def _build_all_env(self):
         events = []
         for isl in self.objects.get(self.model, {}).values():
             if len(events) >= MAX_EVENTS:
@@ -400,7 +521,176 @@ class IslandSyncPC:
                 "eid": isl.eid, "type": isl.type, "created": isl.created,
                 "content": isl.content,
             })
-        self._send_env(CMD_ALL, ver=self._next_ver(), payload={"events": events})
+        return {
+            "cmd": CMD_ALL, "model": self.model, "name": self.name,
+            "ver": self._next_ver(), "proto": PROTO_VERSION,
+            "payload": {"events": events},
+        }
+
+    def send_all(self):
+        env = self._build_all_env()
+        self._send_proto(env)
+        if self.multicast_on:
+            self._mirror_all(env)
+
+    def send_ota_all(self, controller_ip):
+        """OTA 执行后的响应：同一 ver 的 all 先单播给控制方，再组播一次，不走优先镜像。"""
+        env = self._build_all_env()
+        if controller_ip:
+            uni = dict(env)
+            uni["ackReq"] = True
+            uni["proto"] = PROTO_VERSION
+            self._send_proto(uni, controller_ip)
+        self._send_proto(env)
+
+    def _mirror_all(self, base_env):
+        """给单播优先 peer 镜像同一 ver 的 all 副本，并要求 ACK。"""
+        now = time.time()
+        for peer, until in list(self._preferred_until.items()):
+            if until <= now or peer == self.model:
+                continue
+            p = self.peers.get(peer) or {}
+            ip = p.get("ip")
+            if ip:
+                self._send_unicast_all(peer, base_env, ip)
+
+    def _send_unicast_all(self, peer, base_env, ip):
+        if not self.multicast_on:
+            return
+        env = dict(base_env)
+        env["ackReq"] = True
+        env["proto"] = PROTO_VERSION
+        self._send_proto(env, ip)
+        self._pending_all[peer] = {
+            "env": env, "ip": ip, "attempts": 0,
+            "next_at": time.time() + ACK_RETRY_S,
+        }
+
+    def _tick_reliability(self):
+        now = time.time()
+        if not self.multicast_on:
+            self._preferred_until.clear()
+            self._pending_all.clear()
+            self._pending_ota.clear()
+            self._last_want_sent.clear()
+            return
+
+        # 单播 all：没 ACK 就重发同一个 ver
+        for peer, p in list(self._pending_all.items()):
+            if now < p["next_at"]:
+                continue
+            if p["attempts"] >= MAX_RETRIES:
+                self._pending_all.pop(peer, None)
+                continue
+            p["attempts"] += 1
+            self._send_proto(p["env"], p["ip"])
+            p["next_at"] = now + ACK_RETRY_S * (p["attempts"] + 1)
+
+        # ota：同一个 reqId 重发；接收端去重
+        for req_id, p in list(self._pending_ota.items()):
+            if now - p["created"] > OTA_DEDUP_S:
+                self._pending_ota.pop(req_id, None)
+                continue
+            if now < p["next_at"]:
+                continue
+            if p["attempts"] >= MAX_RETRIES:
+                self._pending_ota.pop(req_id, None)
+                action = (p["env"].get("payload") or {}).get("action", "?")
+                self.on_event("log", f"ota {action} 无 ACK，已停止重试")
+                continue
+            p["attempts"] += 1
+            self._send_proto(p["env"], p["ip"])
+            p["next_at"] = now + ACK_RETRY_S * (p["attempts"] + 1)
+
+        for key, val in list(self._ota_seen.items()):
+            if now - val["at"] > OTA_DEDUP_S:
+                self._ota_seen.pop(key, None)
+
+        # 4s 没有收到某个 peer 的组播 all → 单播 want_latest；收到单播后每 5s 续租
+        for peer, info in list(self.peers.items()):
+            if peer == self.model:
+                continue
+            if self.peer_proto.get(peer, 0) < PROTO_VERSION:
+                continue
+            ip = info.get("ip")
+            if not ip:
+                continue
+            last_m = self._last_mcast_all.setdefault(peer, now)
+            if now - last_m < FALLBACK_S:
+                continue
+            last_u = self._last_unicast_all.get(peer, 0.0)
+            interval = WANT_RENEW_S if now - last_u < 2.0 else WANT_RETRY_S
+            if now - self._last_want_sent.get(peer, 0.0) < interval:
+                continue
+            self._last_want_sent[peer] = now
+            if peer not in self._want_logged:
+                self._want_logged.add(peer)
+                name = info.get("name") or peer
+                self.on_event("log", f"↔ {name} 4s 无组播 all，单播兜底")
+            self._send_proto({
+                "cmd": CMD_WANT_LATEST, "model": self.model,
+                "name": self.name, "proto": PROTO_VERSION,
+            }, ip)
+
+    def _send_ack_all(self, ver, ip):
+        self._send_proto({
+            "cmd": CMD_ACK, "model": self.model, "proto": PROTO_VERSION,
+            "payload": {"kind": "all", "ver": int(ver)},
+        }, ip)
+
+    def _send_ota_ack(self, req_id, ok, error, ip):
+        payload = {"kind": "ota", "reqId": req_id, "ok": bool(ok)}
+        if error:
+            payload["error"] = str(error)[:200]
+        self._send_proto({
+            "cmd": CMD_ACK, "model": self.model, "proto": PROTO_VERSION,
+            "payload": payload,
+        }, ip)
+
+    def _on_want_latest(self, model, ip, name, proto_i):
+        if model == self.model or proto_i < PROTO_VERSION or not self.multicast_on:
+            return
+        self.peer_proto[model] = max(self.peer_proto.get(model, 0), proto_i)
+        self._touch(model, ip, name)
+        self._last_mcast_all.setdefault(model, time.time())
+        self._preferred_until[model] = time.time() + PREFERRED_S
+        if model not in self._want_logged:
+            self._want_logged.add(model)
+            self.on_event("log", f"↔ {name or model} want_latest：单播兜底")
+        # 回一轮最新 all：组播 + 单播优先 peer（含请求方）的单播副本
+        self.send_all()
+
+    def _on_ack(self, obj, ip):
+        payload = obj.get("payload") or {}
+        model = obj.get("model", "")
+        kind = payload.get("kind")
+        if kind == "all":
+            ver = payload.get("ver")
+            pending = self._pending_all.get(model)
+            if pending and pending["env"].get("ver") == ver:
+                self._pending_all.pop(model, None)
+        elif kind == "ota":
+            req_id = payload.get("reqId")
+            pending = self._pending_ota.pop(req_id, None)
+            if pending:
+                ok = bool(payload.get("ok", True))
+                err = payload.get("error") or ""
+                self.on_event("log", f"← {model} ota ACK {'成功' if ok else '失败'}" +
+                              (f"：{err}" if err else ""))
+
+    def _on_ota_received(self, obj, payload, action, ip):
+        req_id = obj.get("reqId")
+        now = time.time()
+        if req_id:
+            cached = self._ota_seen.get(req_id)
+            if cached and now - cached["at"] <= OTA_DEDUP_S:
+                self._send_ota_ack(req_id, cached["ok"], cached.get("error"), ip)
+                self.on_event("log", f"← ota 重复请求 {req_id}，跳过执行")
+                return
+            self._ota_seen[req_id] = {"ok": True, "error": None, "at": now}
+        self.on_event("ota", action, payload, ip)
+        if req_id:
+            self._send_ota_ack(req_id, True, None, ip)
 
     def request_cover(self, model, eid):
         """向岛的原设备单播 get 要封面（PC 也要封面：给 Win11 媒体控件/列表用）"""
@@ -419,25 +709,60 @@ class IslandSyncPC:
         self._send_proto(env, ip)
 
     # ---------- 本地岛管理 ----------
-    def create_media(self, title, artist, dur_ms, progress_pct, playing, cover_path=None, cover_bytes=None):
+    def _apply_pos(self, c, pos_ms=None, progress_pct=None, pos_at_ms=None):
+        """统一写 pos / progress / posAt；pos 是毫秒，progress 保留给旧客户端。"""
+        try:
+            dur_ms = max(0, int(c.get("dur", 0) or 0))
+        except (TypeError, ValueError):
+            dur_ms = 0
+        if pos_ms is not None:
+            try:
+                p = max(0, int(pos_ms))
+            except (TypeError, ValueError):
+                p = 0
+            if dur_ms > 0:
+                p = min(p, dur_ms)
+            c["pos"] = p
+            c["progress"] = int(p * 100 / dur_ms) if dur_ms > 0 else 0
+        elif progress_pct is not None:
+            try:
+                pct = max(0, min(100, int(progress_pct)))
+            except (TypeError, ValueError):
+                pct = 0
+            c["progress"] = pct
+            c["pos"] = int(dur_ms * pct / 100) if dur_ms > 0 else 0
+        if pos_at_ms is not None:
+            try:
+                c["posAt"] = int(pos_at_ms)
+            except (TypeError, ValueError):
+                c["posAt"] = now_ms()
+        elif pos_ms is not None or progress_pct is not None or c.get("posAt") is None:
+            c["posAt"] = now_ms()
+
+    def create_media(self, title, artist, dur_ms, progress_pct, playing, cover_path=None, cover_bytes=None,
+                     pos_ms=None, pos_at_ms=None):
         # 换歌：先把上一首结束掉（否则旧的 eid 会一直留在 objects 里，每次 all 都把它带上）
         if self.my_eid:
             self.delete_media()
         self.my_eid = "%04x" % (int(time.time() * 1000) & 0xFFFF)
         self.my_cover_path = cover_path
         self.my_cover_bytes = cover_bytes
+        dur_ms = max(0, int(dur_ms or 0))
         content = {
             "title": title, "artist": artist,
-            "progress": progress_pct, "playing": playing,
-            "pos": int(dur_ms * progress_pct / 100), "dur": dur_ms,
+            "progress": int(progress_pct or 0), "playing": bool(playing),
+            "pos": 0, "dur": dur_ms,
         }
+        self._apply_pos(content, pos_ms=pos_ms, progress_pct=progress_pct, pos_at_ms=pos_at_ms)
         isl = Island(self.model, self.my_eid, "media", now_ms(), content)
         self.objects.setdefault(self.model, {})[self.my_eid] = isl
         self.my_content = content
         self.send_all()
+        self._warm_my_lyrics()
         self.on_event("log", f"已发布岛 {isl.id}")
 
-    def update_media(self, progress_pct=None, playing=None, title=None, artist=None):
+    def update_media(self, progress_pct=None, playing=None, title=None, artist=None,
+                     pos_ms=None, dur_ms=None, pos_at_ms=None):
         if self.my_eid is None or self.my_content is None:
             return
         c = self.my_content
@@ -445,13 +770,55 @@ class IslandSyncPC:
             c["title"] = title
         if artist is not None:
             c["artist"] = artist
-        if progress_pct is not None:
-            c["progress"] = progress_pct
-            c["pos"] = int(c.get("dur", 0) * progress_pct / 100)
+        if dur_ms is not None:
+            c["dur"] = max(0, int(dur_ms or 0))
+        if pos_ms is not None:
+            self._apply_pos(c, pos_ms=pos_ms, pos_at_ms=pos_at_ms)
+        elif progress_pct is not None:
+            self._apply_pos(c, progress_pct=progress_pct, pos_at_ms=pos_at_ms)
+        elif pos_at_ms is not None:
+            c["posAt"] = int(pos_at_ms)
+            if c.get("posAt") is None:
+                c["posAt"] = now_ms()
         if playing is not None:
-            c["playing"] = playing
+            c["playing"] = bool(playing)
+            if pos_at_ms is None and (pos_ms is None and progress_pct is None):
+                # 仅播放状态变化：以当前 pos 重新起算
+                c["posAt"] = now_ms()
         isl = self.objects[self.model][self.my_eid]
         isl.content = c
+        self._warm_my_lyrics()
+
+    def _warm_my_lyrics(self):
+        """本机媒体变化时异步拉取歌词并保存单独的 .lrc 文件，失败短时间不重复请求。"""
+        content = dict(self.my_content or {})
+        if not content.get("title"):
+            return
+        if pc_lyrics.load_cached(content):
+            return
+        key = pc_lyrics.content_song_key(content)
+        now = time.time()
+        with self._lyrics_lock:
+            if key in self._lyrics_inflight:
+                return
+            if now - self._lyrics_tried.get(key, 0.0) < 300.0:
+                return
+            self._lyrics_tried[key] = now
+            self._lyrics_inflight.add(key)
+
+        def work():
+            try:
+                got = pc_lyrics.fetch_and_store(content)
+                if got:
+                    text, source, path = got
+                    self._lyrics_tried.pop(key, None)
+                    self.on_event("log", f"歌词已缓存：{content.get('title', '')}（{source}）")
+                    self.on_event("lyrics", self.model, self.my_eid, path)
+            finally:
+                with self._lyrics_lock:
+                    self._lyrics_inflight.discard(key)
+
+        threading.Thread(target=work, name="lyrics-fetch", daemon=True).start()
 
     def delete_media(self):
         if self.my_eid is None:
@@ -500,6 +867,15 @@ class IslandSyncPC:
 
         if not model:
             return
+        try:
+            proto_i = int(obj.get("proto", 0) or 0)
+        except (TypeError, ValueError):
+            proto_i = 0
+        # 只有 sender=model 的命令能代表对方能力；get/put/ota 的 model 是目标方
+        if cmd in (CMD_ALL, CMD_DEL, CMD_WANT_LATEST, CMD_ACK) and model != self.model:
+            if proto_i >= PROTO_VERSION:
+                self.peer_proto[model] = max(self.peer_proto.get(model, 0), proto_i)
+
         # 通告类命令里 model 是"发送方"；get/put/ota 里 model 是"目标方"
         if cmd in (CMD_ALL, CMD_DEL):
             if model == self.model:
@@ -509,6 +885,19 @@ class IslandSyncPC:
         eid = obj.get("eid")
 
         if cmd == CMD_ALL:
+            ack_req = obj.get("ackReq") is True
+            ver = obj.get("ver")
+            if ack_req and isinstance(ver, int):
+                self._last_unicast_all[model] = time.time()
+                self._send_ack_all(ver, ip)
+            elif not ack_req:
+                self._last_mcast_all[model] = time.time()
+            # ver 去重：重复的单播 all（ACK 重试）只回 ACK，不再覆盖状态
+            if isinstance(ver, int):
+                last = self._last_ver.get(model, 0)
+                if ver <= last:
+                    return
+                self._last_ver[model] = ver
             events = (obj.get("payload") or {}).get("events") or []
             part = {}
             for e in events[:MAX_EVENTS]:
@@ -527,6 +916,14 @@ class IslandSyncPC:
                     self._cover_denied.discard(oid)
                 if oid not in self.covers:
                     self.request_cover(model, e)
+            for e, isl in part.items():
+                if isl.type != "media" or not isl.content.get("title"):
+                    continue
+                pending = self._pending_lyrics.pop(f"{model}:{e}", None)
+                if pending:
+                    pc_lyrics.save_cached(isl.content, pending)
+                    self.on_event("lyrics", model, e, pc_lyrics.lyric_path(isl.content))
+                self._maybe_request_lyrics(model, e, isl.content)
             self.on_event("refresh")
 
         elif cmd == CMD_DEL:
@@ -534,7 +931,7 @@ class IslandSyncPC:
             self.on_event("refresh")
 
         elif cmd == CMD_GET:
-            self._reply_cover(model, eid, ip)
+            self._reply_get(model, eid, obj.get("payload") or {}, ip)
 
         elif cmd == CMD_PUT:
             self._assemble_put(model, eid, obj.get("payload") or {})
@@ -543,7 +940,13 @@ class IslandSyncPC:
             payload = obj.get("payload") or {}
             action = payload.get("action", "")
             if model == self.model:
-                self.on_event("ota", action, payload)
+                self._on_ota_received(obj, payload, action, ip)
+
+        elif cmd == CMD_WANT_LATEST:
+            self._on_want_latest(model, ip, obj.get("name"), proto_i)
+
+        elif cmd == CMD_ACK:
+            self._on_ack(obj, ip)
 
     def _touch(self, model, ip, name=None):
         p = self.peers.setdefault(model, {"name": "", "ip": ip, "seen": 0})
@@ -553,7 +956,111 @@ class IslandSyncPC:
             p["name"] = name
         self.on_event("refresh")
 
-    # ---------- 封面 ----------
+    # ---------- get / put（封面 / 歌词） ----------
+
+    def _maybe_request_lyrics(self, model, eid, content):
+        """收到 media 岛后请求歌词；每首歌每端请求一次，失败短时间不再问。"""
+        if not isinstance(content, dict) or not content.get("title"):
+            return
+        if pc_lyrics.load_cached(content):
+            return
+        sk = pc_lyrics.content_song_key(content)
+        key = f"{model}:{eid}:{sk}"
+        now = time.time()
+        denied_until = self._lyrics_denied.get(key, 0.0)
+        if now < denied_until:
+            return
+        if now - self._lyrics_asked.get(key, 0.0) < 8.0:
+            return
+        self._lyrics_asked[key] = now
+        env = {"cmd": CMD_GET, "model": model, "eid": eid,
+               "payload": {"parts": ["lyrics"]}, "proto": PROTO_VERSION}
+        peer = self.peers.get(model) or {}
+        ip = peer.get("ip")
+        if ip:
+            self._send_proto(env, ip)
+        else:
+            self._send_proto(env)
+
+    def _reply_get(self, target_model, eid, payload, ip):
+        if not eid:
+            return
+        parts = payload.get("parts") if isinstance(payload, dict) else None
+        if not isinstance(parts, list) or not parts:
+            parts = ["cover"]
+        for part in parts:
+            if part == "cover":
+                self._reply_cover(target_model, eid, ip)
+            elif part == "lyrics":
+                self._reply_lyrics(target_model, eid, ip)
+            else:
+                self._send_put_error(target_model, eid, str(part), "unsupported", ip)
+
+    def _send_put_error(self, target_model, eid, part, error, ip):
+        env = {"cmd": CMD_PUT, "model": target_model, "eid": eid,
+               "payload": {"part": part, "error": error}}
+        if ip:
+            self._send_proto(env, ip)
+        else:
+            self._send_proto(env)
+
+    def _reply_lyrics(self, target_model, eid, ip):
+        """对端 get lyrics：只由岛的源设备回 put；没有缓存就异步拉取后回复。"""
+        if target_model != self.model:
+            self._send_put_error(target_model, eid, "lyrics", "unsupported", ip)
+            return
+        obj = self.objects.get(self.model, {}).get(eid)
+        if obj is None or obj.type != "media":
+            self._send_put_error(self.model, eid, "lyrics", "not_found", ip)
+            return
+        content = dict(obj.content or {})
+        text = pc_lyrics.load_cached(content)
+        if text:
+            self._send_put_lyrics(self.model, eid, text, ip)
+            return
+        if not content.get("title"):
+            self._send_put_error(self.model, eid, "lyrics", "not_found", ip)
+            return
+        job_key = f"{eid}:{ip}"
+        with self._lyrics_lock:
+            if job_key in self._lyrics_reply_inflight:
+                return
+            self._lyrics_reply_inflight.add(job_key)
+
+        def work():
+            try:
+                got = pc_lyrics.fetch_and_store(content)
+                if got:
+                    self._send_put_lyrics(self.model, eid, got[0], ip)
+                else:
+                    self._send_put_error(self.model, eid, "lyrics", "not_found", ip)
+            except Exception as e:
+                self.on_event("log", f"歌词拉取失败: {e}")
+                self._send_put_error(self.model, eid, "lyrics", "not_found", ip)
+            finally:
+                with self._lyrics_lock:
+                    self._lyrics_reply_inflight.discard(job_key)
+
+        threading.Thread(target=work, name="lyrics-reply", daemon=True).start()
+
+    def _send_put_lyrics(self, model, eid, text, ip):
+        raw = pc_lyrics.normalize_lyrics(text).encode("utf-8")
+        if not raw or len(raw) > 512 * 1024:
+            return
+        b64 = base64.b64encode(raw).decode("ascii")
+        chunks = [b64[i:i + CHUNK] for i in range(0, len(b64), CHUNK)] or [""]
+        total = len(chunks)
+        msgid = f"{eid}-lyrics"
+        for idx, ch in enumerate(chunks):
+            payload = {
+                "part": "lyrics", "mime": "text/plain; charset=utf-8", "size": len(raw),
+                "data": ch, "msgId": msgid, "idx": idx, "total": total,
+            }
+            env = {"cmd": CMD_PUT, "model": model, "eid": eid, "payload": payload}
+            self._send_proto(env, ip)
+            time.sleep(0.002)
+        self.on_event("log", f"→ 歌词已发送 {msgid}（{total} 片，{len(raw)}B）")
+
     def _reply_cover(self, target_model, eid, ip):
         """对端 get：如果这个岛有封面就回 put"""
         raw = None
@@ -582,41 +1089,84 @@ class IslandSyncPC:
             time.sleep(0.002)
 
     def _assemble_put(self, model, eid, payload):
+        part = str(payload.get("part") or "cover")
         if payload.get("error"):
-            # 对端说这个岛没封面（比如 B 站视频）→ 标记，以后不再重复请求
-            self._cover_denied.add(f"{model}:{eid}")
+            if part == "cover":
+                # 对端说这个岛没封面（比如 B 站视频）→ 标记，以后不再重复请求
+                self._cover_denied.add(f"{model}:{eid}")
+            else:
+                if part == "lyrics":
+                    obj = self.objects.get(model, {}).get(eid)
+                    if obj is not None:
+                        sk = pc_lyrics.content_song_key(obj.content)
+                        self._lyrics_denied[f"{model}:{eid}:{sk}"] = time.time() + 600.0
+                self.on_event("log", f"← {model} {part} 获取失败: {payload.get('error')}")
             return
-        data = payload.get("data", "")
-        total = int(payload.get("total", 1))
-        msgid = payload.get("msgId", "")
+        data = str(payload.get("data", ""))
+        total = max(1, int(payload.get("total", 1) or 1))
+        msgid = str(payload.get("msgId") or f"{eid}:{part}")
         if total <= 1:
-            self._store_cover(model, eid, data)
+            self._store_blob(model, eid, part, data)
             return
-        buf = self._put_buf.setdefault(msgid, {"total": total, "parts": {}})
+        buf = self._put_buf.setdefault(
+            msgid, {"total": total, "parts": {}, "part": part, "model": model, "eid": eid}
+        )
         buf["parts"][int(payload.get("idx", 0))] = data
         if len(buf["parts"]) >= total:
             self._put_buf.pop(msgid, None)
-            self._store_cover(model, eid, "".join(buf["parts"][i] for i in range(total)))
+            joined = "".join(str(buf["parts"].get(i, "")) for i in range(total))
+            self._store_blob(buf.get("model", model), buf.get("eid", eid), buf.get("part", part), joined)
 
-    _put_buf = {}
-
-    def _store_cover(self, model, eid, b64):
+    def _store_blob(self, model, eid, part, b64):
         try:
             raw = base64.b64decode(b64)
-            self.covers[f"{model}:{eid}"] = raw
-            self.on_event("refresh")
         except Exception:
-            pass
+            return
+        if part == "lyrics":
+            text = pc_lyrics.normalize_lyrics(raw.decode("utf-8", "replace"))
+            if not text.strip():
+                return
+            obj = self.objects.get(model, {}).get(eid)
+            if obj is None:
+                # put 比 all 先到：先挂着，等 all 带着 content 到达再落盘
+                self._pending_lyrics[f"{model}:{eid}"] = text
+                return
+            path = pc_lyrics.save_cached(obj.content, text)
+            if path:
+                sk = pc_lyrics.content_song_key(obj.content)
+                self._lyrics_denied.pop(f"{model}:{eid}:{sk}", None)
+                self.on_event("log", f"← {model} 收到歌词（{len(raw)}B）")
+                self.on_event("lyrics", model, eid, path)
+            return
+        # 封面兼容原逻辑
+        self.covers[f"{model}:{eid}"] = raw
+        self.on_event("refresh")
 
     # ---------- 反向控制 ----------
     def send_ota(self, target_model, eid, action, args=None):
         payload = {"action": action}
         if args:
             payload["args"] = args
-        env = {"cmd": CMD_OTA, "model": target_model, "eid": eid, "payload": payload}
         # ota 是点对点命令：优先单播到对端 IP（组播丢包率高，手机上偶发收不到）
         peer = self.peers.get(target_model)
         ip = peer.get("ip") if peer else None
+        reliable = ip is not None and self.peer_proto.get(target_model, 0) >= PROTO_VERSION
+        if reliable:
+            self._ota_seq += 1
+            req_id = f"{self.model}-{int(time.time() * 1000):x}-{self._ota_seq}"
+            env = {
+                "cmd": CMD_OTA, "model": target_model, "eid": eid,
+                "payload": payload, "proto": PROTO_VERSION, "reqId": req_id,
+            }
+            self._send_proto(env, ip)
+            now = time.time()
+            self._pending_ota[req_id] = {
+                "env": env, "ip": ip, "target": target_model,
+                "attempts": 0, "next_at": now + ACK_RETRY_S, "created": now,
+            }
+            self.on_event("log", f"→ ota {action} ({target_model}:{eid}) 单播，等待 ACK")
+            return
+        env = {"cmd": CMD_OTA, "model": target_model, "eid": eid, "payload": payload}
         if ip:
             self._send_proto(env, ip)
         else:

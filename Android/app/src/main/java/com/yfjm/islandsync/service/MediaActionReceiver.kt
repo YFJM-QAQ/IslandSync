@@ -27,11 +27,8 @@ class MediaActionReceiver : BroadcastReceiver() {
             return
         }
 
-        val env = Protocol.ota(obj.originDeviceId, obj.eid, action)
         Thread {
-            SyncHub.unicast(obj.originDeviceId, env)
-                .onSuccess { SyncHub.log("通知按钮 → ota $action 已发出") }
-                .onFailure { SyncHub.log("通知按钮 → ota $action 失败: ${it.message}") }
+            SyncHub.sendOta(obj.originDeviceId, obj.eid, action, source = "通知按钮")
         }.start()
     }
 

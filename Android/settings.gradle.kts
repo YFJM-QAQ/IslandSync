@@ -21,3 +21,4 @@ dependencyResolutionManagement {
 rootProject.name = "IslandSync"
 include(":app")
 include(":vivo")
+include(":liveuptest")

@@ -17,6 +17,10 @@ import android.util.Log
 import com.yfjm.islandsync.collect.MediaCollector
 import com.yfjm.islandsync.core.Envelope
 import com.yfjm.islandsync.core.EventEntry
+import com.yfjm.islandsync.core.LyricStore
+import com.yfjm.islandsync.core.Lyrics
+import com.yfjm.islandsync.core.LyricsService
+import com.yfjm.islandsync.core.MediaContent
 import com.yfjm.islandsync.core.Proto
 import com.yfjm.islandsync.core.Protocol
 import com.yfjm.islandsync.core.RuntimeFlags
@@ -63,6 +67,16 @@ class SyncService : Service() {
 
     private val putBufs = mutableMapOf<String, PutBuf>()
 
+    /** 歌词请求节流 / 失败负缓存 / 比 all 先到的 put 暂存（key = model:eid） */
+    private val lyricsAsked = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lyricsSeen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val lyricsDenied = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val pendingLyrics = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** ota 去重缓存：reqId → 上次执行结果（30 秒内重复 reqId 只重发 ACK，不再执行） */
+    private data class OtaAck(val ok: Boolean, val error: String?, val at: Long)
+    private val otaAckCache = mutableMapOf<String, OtaAck>()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -107,6 +121,7 @@ class SyncService : Service() {
                 stale.forEach {
                     lastSeen.remove(it)
                     lastVer.remove(it)
+                    SyncHub.forgetPeer(it)
                     val n = SyncHub.store.clearOrigin(it)
                     if (n > 0) {
                         IslandController.render(SyncHub.store.objects)
@@ -114,6 +129,24 @@ class SyncService : Service() {
                         Log.i(SyncHub.TAG, "peer offline: $it cleared=$n")
                     }
                 }
+            }
+        }
+
+        // 2.1：4s 组播静默单播兜底 + 单播 ACK/OTA 重试巡检
+        scope.launch {
+            while (true) {
+                delay(200)
+                runCatching { SyncHub.tickReliability(this@SyncService) }
+                    .onFailure { Log.w(SyncHub.TAG, "reliability tick failed: ${it.message}") }
+            }
+        }
+
+        // 进度条推算：系统岛/通知每 250ms 刷新一次（内部 500ms 节流），胶囊自己 100ms ticker
+        scope.launch {
+            while (true) {
+                delay(250)
+                runCatching { IslandController.refreshProgress() }
+                    .onFailure { Log.w(SyncHub.TAG, "progress refresh failed: ${it.message}") }
             }
         }
 
@@ -196,6 +229,21 @@ class SyncService : Service() {
             return
         }
 
+        // 对端能力（proto ≥ 21）：只认 sender=model 的命令；get/put/ota 的 model 是目标方
+        if (env.cmd in setOf(Proto.ALL, Proto.DEL, Proto.WANT_LATEST, Proto.ACK)) {
+            SyncHub.recordPeerProto(env.model, env.proto)
+        }
+
+        // 单播 all（ackReq=true）：无论 ver 是否重复都 ACK；组播 all 更新兜底计时
+        if (env.cmd == Proto.ALL) {
+            if (env.ackReq == true) {
+                SyncHub.noteUnicastAll(env.model)
+                env.ver?.let { SyncHub.unicastTo(from, Protocol.ackAll(mine, it)) }
+            } else {
+                SyncHub.noteMulticastAll(env.model)
+            }
+        }
+
         // ver 去重（只有通告类带 ver）
         val ver = env.ver
         var isNewPeer = false
@@ -209,9 +257,11 @@ class SyncService : Service() {
             lastVer[env.model] = ver
         }
 
-        lastSeen[env.model] = System.currentTimeMillis()
-        SyncHub.peerLastSeen[env.model] = System.currentTimeMillis()
-        SyncHub.peerIp[env.model] = from
+        if (env.model != mine) {
+            lastSeen[env.model] = System.currentTimeMillis()
+            SyncHub.peerLastSeen[env.model] = System.currentTimeMillis()
+            SyncHub.peerIp[env.model] = from
+        }
 
         // 名字随 all 带过来；新设备首次出现时补一轮 all
         if (env.cmd in setOf(Proto.ALL, Proto.DEL)) {
@@ -227,7 +277,9 @@ class SyncService : Service() {
             Proto.DEL -> onDel(env)
             Proto.GET -> onGet(env, from)
             Proto.PUT -> onPut(env)
-            Proto.OTA -> onOta(env)
+            Proto.OTA -> onOta(env, from)
+            Proto.WANT_LATEST -> SyncHub.handleWantLatest(this, env, from)
+            Proto.ACK -> SyncHub.handleAck(env)
             else -> Log.w(SyncHub.TAG, "未处理命令: ${env.cmd}")
         }
     }
@@ -271,10 +323,44 @@ class SyncService : Service() {
             }
         }
 
+        // 收到 media 岛后，为每首歌准备本机独立的 .lrc 文件（本地已有则跳过）
+        for (obj in SyncHub.store.remoteByModel(env.model)) {
+            if (obj.islandType != "media") continue
+            val mc = MediaContent.decode(obj.content) ?: continue
+            if (mc.title.isBlank()) continue
+            val pending = pendingLyrics.remove(obj.id)
+            if (pending != null) {
+                LyricStore.write(this, mc, pending)
+                SyncHub.log("← ${env.model} 收到歌词（${pending.toByteArray(Charsets.UTF_8).size}B）")
+            }
+            maybeRequestLyrics(env.model, obj.eid, mc)
+        }
+
         IslandController.render(SyncHub.store.objects)
         val n = SyncHub.store.byModel(env.model).size
         Log.i(SyncHub.TAG, "APPLIED all model=${env.model} ver=${env.ver} events=$n")
         SyncHub.log("← ${env.model} all  $n 个岛")
+    }
+
+    private fun maybeRequestLyrics(model: String, eid: String, mc: MediaContent) {
+        val sk = Lyrics.contentSongKey(mc)
+        val key = "$model:$eid:$sk"
+        if (LyricStore.read(this, mc) != null) {
+            if (lyricsSeen.add("hit:$key")) {
+                Log.i(SyncHub.TAG, "lyrics cache hit model=$model eid=$eid key=${sk.take(8)}")
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if ((lyricsDenied[key] ?: 0L) > now) return
+        if (now - (lyricsAsked[key] ?: 0L) < 8000L) return
+        lyricsAsked[key] = now
+        SyncHub.unicast(model, Protocol.get(model, eid, listOf("lyrics")))
+            .onFailure { Log.w(SyncHub.TAG, "get lyrics failed: ${it.message}") }
+            .onSuccess {
+                Log.i(SyncHub.TAG, "lyrics get sent model=$model eid=$eid key=${key.take(8)}")
+                SyncHub.log("→ 向 $model 请求歌词 $eid")
+            }
     }
 
     private fun onDel(env: Envelope) {
@@ -292,6 +378,10 @@ class SyncService : Service() {
         val parts = env.payload?.optJSONArray("parts") ?: return
         for (i in 0 until parts.length()) {
             val part = parts.getString(i)
+            if (part == "lyrics") {
+                onGetLyrics(env.model, eid, from)
+                continue
+            }
             if (part != "cover") {
                 replyPut(env.model, eid, part, error = "unsupported", toIp = from)
                 continue
@@ -309,11 +399,41 @@ class SyncService : Service() {
         }
     }
 
+    private fun onGetLyrics(targetModel: String, eid: String, from: String) {
+        if (targetModel != SyncHub.myModel) {
+            replyPut(targetModel, eid, "lyrics", "unsupported", from)
+            return
+        }
+        val obj = SyncHub.store.find("$targetModel:$eid")
+        val mc = obj?.let { MediaContent.decode(it.content) }
+        if (obj == null || mc == null || mc.title.isBlank()) {
+            replyPut(targetModel, eid, "lyrics", "not_found", from)
+            return
+        }
+        val cached = LyricStore.read(this, mc)
+        if (cached != null) {
+            sendPutChunks(targetModel, eid, "lyrics", cached.toByteArray(Charsets.UTF_8), from,
+                mime = "text/plain; charset=utf-8")
+            return
+        }
+        LyricsService.fetchAsync(applicationContext, mc) { lrc, _ ->
+            if (lrc != null) {
+                sendPutChunks(targetModel, eid, "lyrics", lrc.toByteArray(Charsets.UTF_8), from,
+                    mime = "text/plain; charset=utf-8")
+            } else {
+                replyPut(targetModel, eid, "lyrics", "not_found", from)
+            }
+        }
+    }
+
     private fun replyPut(model: String, eid: String, part: String, error: String, toIp: String) {
         SyncHub.unicastTo(toIp, Protocol.putError(model, eid, part, error))
     }
 
-    private fun sendPutChunks(model: String, eid: String, part: String, bytes: ByteArray, toIp: String) {
+    private fun sendPutChunks(
+        model: String, eid: String, part: String, bytes: ByteArray, toIp: String,
+        mime: String = "image/jpeg",
+    ) {
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val chunkSize = 1000
         val total = ((b64.length + chunkSize - 1) / chunkSize).coerceAtLeast(1)
@@ -325,12 +445,13 @@ class SyncService : Service() {
                 val data = b64.substring(from, to)
                 SyncHub.unicastTo(
                     toIp,
-                    Protocol.put(model, eid, part, "image/jpeg", bytes.size, data, msgId, idx, total),
+                    Protocol.put(model, eid, part, mime, bytes.size, data, msgId, idx, total),
                 )
                 if (idx % 8 == 7) delay(10)
             }
+            val label = if (part == "lyrics") "歌词" else "封面"
             Log.i(SyncHub.TAG, "put sent: $msgId total=$total size=${bytes.size}")
-            SyncHub.log("→ 封面已发送 $msgId（${total} 片，${bytes.size}B）")
+            SyncHub.log("→ $label 已发送 $msgId（${total} 片，${bytes.size}B）")
         }
     }
 
@@ -339,6 +460,14 @@ class SyncService : Service() {
         val p = env.payload ?: return
 
         if (p.has("error")) {
+            val part = p.optString("part")
+            if (part == "lyrics") {
+                val mc = SyncHub.store.find("${env.model}:$eid")?.let { MediaContent.decode(it.content) }
+                if (mc != null) {
+                    val key = "${env.model}:$eid:${Lyrics.contentSongKey(mc)}"
+                    lyricsDenied[key] = System.currentTimeMillis() + 600_000L
+                }
+            }
             SyncHub.log("← ${env.model} put 失败: ${p.getString("error")} ($eid)")
             return
         }
@@ -375,6 +504,25 @@ class SyncService : Service() {
                 return@runCatching
             }
             val obj = SyncHub.store.find("$model:$eid")
+            if (part == "lyrics") {
+                val text = Lyrics.normalize(String(bytes, Charsets.UTF_8))
+                if (text.isBlank()) return@runCatching
+                val mc = obj?.let { MediaContent.decode(it.content) }
+                if (obj == null || mc == null) {
+                    pendingLyrics["$model:$eid"] = text
+                    Log.i(SyncHub.TAG, "lyrics pending model=$model eid=$eid bytes=${bytes.size}")
+                    return@runCatching
+                }
+                val file = LyricStore.write(this, mc, text)
+                if (file != null) {
+                    val sk = Lyrics.contentSongKey(mc)
+                    lyricsDenied.remove("$model:$eid:$sk")
+                    Log.i(SyncHub.TAG, "lyrics stored model=$model eid=$eid bytes=${bytes.size}")
+                    SyncHub.log("← $model 收到歌词（${bytes.size}B）")
+                    IslandController.render(SyncHub.store.objects)
+                }
+                return@runCatching
+            }
             val content = obj?.content ?: ""
             val target = com.yfjm.islandsync.ui.CoverStore.file(this, model, eid, content)
             com.yfjm.islandsync.ui.CoverStore.clearOld(this, model, eid, target)
@@ -386,12 +534,25 @@ class SyncService : Service() {
 
     // ---------------- ota（反向控制） ----------------
 
-    private fun onOta(env: Envelope) {
+    private fun onOta(env: Envelope, from: String) {
         if (env.model != SyncHub.myModel) return   // 不是给我的
         val p = env.payload ?: return
         val action = p.optString("action", "")
         if (action.isEmpty()) return
         val args = if (p.has("args")) p.getJSONObject("args") else null
+        val reqId = env.reqId
+        val now = System.currentTimeMillis()
+
+        // reqId 去重：重复请求只重发上次 ACK，不再执行动作
+        if (reqId != null) {
+            otaAckCache.entries.removeAll { now - it.value.at > 30_000L }
+            val cached = otaAckCache[reqId]
+            if (cached != null) {
+                SyncHub.unicastTo(from, Protocol.ackOta(SyncHub.myModel, reqId, cached.ok, cached.error))
+                SyncHub.log("← ota 重复请求 $reqId，跳过执行")
+                return
+            }
+        }
 
         val err = MediaCollector.current()?.handleOta(env.eid, action, args)
         if (err == null) {
@@ -400,15 +561,17 @@ class SyncService : Service() {
             SyncHub.log("← ota $action 失败: $err")
             Log.w(SyncHub.TAG, "ota failed action=$action err=$err")
         }
+        if (reqId != null) {
+            val ok = err == null
+            otaAckCache[reqId] = OtaAck(ok, err, now)
+            SyncHub.unicastTo(from, Protocol.ackOta(SyncHub.myModel, reqId, ok, err))
+        }
         IslandController.render(SyncHub.store.objects)
 
-        // ota 执行后强制广播两轮 all（立即 + 约 0.5 秒后）：
-        // 控制方（另一台手机 / PC）能立刻看到新的播放状态
-        broadcastAll()
-        scope.launch {
-            delay(520)
-            runCatching { broadcastAll() }
-        }
+        // ota 执行后只发一份同 ver 的 all：
+        // 先单播给控制方（它需要立刻看到新状态），再组播一次给房间其他设备。
+        // 不再广播两轮组播 all。
+        SyncHub.sendOtaAll(this, from)
     }
 
     // ================= 前台通知 =================

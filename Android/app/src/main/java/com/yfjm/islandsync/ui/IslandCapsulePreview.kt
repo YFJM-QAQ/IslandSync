@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +59,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import com.yfjm.islandsync.core.LyricDoc
+import com.yfjm.islandsync.core.LyricStore
+import com.yfjm.islandsync.core.Lyrics
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,8 +131,27 @@ fun IslandCapsulePreview(modifier: Modifier = Modifier) {
     val sourceName = island?.let {
         "来自 " + DeviceNames.of(it.originDeviceId, SyncHub.peerNames[it.originDeviceId])
     }
-    val progress = (media?.progress ?: 0).coerceIn(0, 100)
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(island?.id, media?.playing, media?.posAtMs) {
+        nowMs = System.currentTimeMillis()
+        if (media?.playing != false) {
+            while (true) {
+                delay(100)
+                nowMs = System.currentTimeMillis()
+            }
+        }
+    }
+    val progress = (media?.currentProgressPermille(nowMs) ?: 0) / 1000f
     val playing = media?.playing != false
+
+    var lyricDoc by remember(island?.id) { mutableStateOf<LyricDoc?>(null) }
+    LaunchedEffect(island?.id, island?.content) {
+        while (true) {
+            lyricDoc = LyricStore.read(context, island?.content)?.let { Lyrics.parse(it) }
+            delay(500)
+        }
+    }
+    val lyricText = Lyrics.findLine(lyricDoc, media?.currentPositionMs(nowMs) ?: 0L).second?.text ?: ""
 
     val coverFile = island?.let {
         CoverStore.file(context, it.originDeviceId, it.eid, it.content)
@@ -361,11 +384,21 @@ fun IslandCapsulePreview(modifier: Modifier = Modifier) {
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(progress / 100f)
+                                .fillMaxWidth(progress)
                                 .fillMaxHeight()
                                 .background(tint),
                         )
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        lyricText,
+                        modifier = Modifier.fillMaxWidth(),
+                        color = primary.copy(alpha = primary.alpha * 0.88f),
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
                 }
             }
         }

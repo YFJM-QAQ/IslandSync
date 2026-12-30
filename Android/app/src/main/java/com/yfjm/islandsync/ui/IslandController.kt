@@ -102,6 +102,29 @@ object IslandController {
         overlay?.render(shown)
     }
 
+    /**
+     * 周期刷新进度：系统岛 / vivo 分包的通知进度不能等下一次 all 才变化。
+     * 自绘胶囊由 CapsuleOverlay 自己的 250ms ticker 更新进度条。
+     */
+    fun refreshProgress() {
+        val ctx = appContext ?: return
+        if (RuntimeFlags.notifyOn(ctx) == false) return
+        val shown = displayable()
+        if (shown.isEmpty()) return
+        // 全部暂停时进度不会变化，避免每秒无意义重建通知/系统岛
+        if (shown.none { MediaContent.decode(it.content)?.playing != false }) return
+        val engine = PlatformInfo.effectiveEngine(ctx)
+        if (engine == IslandEngine.NONE) return
+        if (engine == IslandEngine.VIVO) {
+            if (!capsuleVisible()) {
+                val sent = notifier?.let { VivoCompanionBridge.render(ctx, it, shown) } == true
+                if (!sent) notifier?.render(shown)
+            }
+            return
+        }
+        if (!capsuleVisible()) notifier?.render(shown)
+    }
+
     /** 系统岛 → 自绘胶囊（点岛触发） */
     fun handoffToCapsule(objects: List<SyncObject>) {
         notifier?.cancelAll()

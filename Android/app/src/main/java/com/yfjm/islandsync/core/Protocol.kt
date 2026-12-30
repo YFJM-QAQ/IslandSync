@@ -4,14 +4,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 协议常量 —— 岛际通（IslandSync）1.0
+ * 协议常量 —— 岛际通（IslandSync）2.1
  *
  * 报文信封（所有命令共用）：
- *   { "cmd", "model", "eid"?, "ver"?, "payload"?, "name"? }
+ *   { "cmd", "model", "eid"?, "ver"?, "payload"?, "name"?, "proto"?, "ackReq"?, "reqId"? }
  *
- * 五命令：
- *   all / del      → 组播，轻量通告（带 ver）
- *   get / put / ota → 单播，点对点（不带 ver）
+ * 命令：
+ *   all / del                 → 组播，轻量通告（带 ver）；all 单播兜底副本带 ackReq
+ *   get / put / ota           → 单播，点对点
+ *   want_latest / ack         → 2.1 可靠扩展：单播兜底请求 / 确认
  */
 object Proto {
 
@@ -20,8 +21,13 @@ object Proto {
     const val GET = "get"
     const val PUT = "put"
     const val OTA = "ota"
+    const val WANT_LATEST = "want_latest"
+    const val ACK = "ack"
 
-    val COMMANDS = setOf(ALL, DEL, GET, PUT, OTA)
+    /** 协议版本：21 = 2.1（单播兜底 + ACK + ota 可靠） */
+    const val VERSION = 21
+
+    val COMMANDS = setOf(ALL, DEL, GET, PUT, OTA, WANT_LATEST, ACK)
     val TYPES = setOf("media", "call", "notify", "nav", "timer")
     val PARTS = setOf("cover", "lyrics")
 
@@ -34,6 +40,9 @@ object Proto {
     const val MAX_EVENTS = 16
     const val MAX_PAGES = 8
     const val MAX_BLOB = 512 * 1024
+
+    /** reqId：ota 可靠重试的去重标识 */
+    val REQ_ID_RE = Regex("^[A-Za-z0-9_.:\\-]{1,96}$")
 
     /** model = 机型-4 位短码 */
     val MODEL_RE = Regex("^[A-Za-z0-9_\\-]{1,40}$")
@@ -62,6 +71,9 @@ data class Envelope(
     val ver: Long? = null,
     val payload: JSONObject? = null,
     val name: String? = null,
+    val proto: Int? = null,
+    val ackReq: Boolean? = null,
+    val reqId: String? = null,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("cmd", cmd)
@@ -70,6 +82,9 @@ data class Envelope(
         ver?.let { put("ver", it) }
         payload?.let { put("payload", it) }
         name?.let { put("name", it) }
+        proto?.let { put("proto", it) }
+        if (ackReq == true) put("ackReq", true)
+        reqId?.let { put("reqId", it) }
     }.toString()
 
     fun bytes(): ByteArray = toJson().toByteArray(Charsets.UTF_8)
@@ -80,7 +95,7 @@ object Protocol {
 
     // ---------------- 构造 ----------------
 
-    fun all(model: String, ver: Long, events: List<EventEntry>, page: Pair<Int, Int>? = null, name: String? = null): Envelope {
+    fun all(model: String, ver: Long, events: List<EventEntry>, page: Pair<Int, Int>? = null, name: String? = null, ackReq: Boolean = false): Envelope {
         val arr = JSONArray()
         events.forEach { e ->
             arr.put(JSONObject().apply {
@@ -96,15 +111,18 @@ object Protocol {
                 put("page", JSONObject().put("idx", it.first).put("total", it.second))
             }
         }
-        return Envelope(Proto.ALL, model, ver = ver, payload = p, name = name)
+        return Envelope(
+            Proto.ALL, model, ver = ver, payload = p, name = name,
+            proto = Proto.VERSION, ackReq = if (ackReq) true else null,
+        )
     }
 
     fun del(model: String, eid: String, ver: Long): Envelope =
-        Envelope(cmd = Proto.DEL, model = model, eid = eid, ver = ver)
+        Envelope(cmd = Proto.DEL, model = model, eid = eid, ver = ver, proto = Proto.VERSION)
 
     fun get(model: String, eid: String, parts: List<String> = listOf("cover")): Envelope =
         Envelope(
-            cmd = Proto.GET, model = model, eid = eid,
+            cmd = Proto.GET, model = model, eid = eid, proto = Proto.VERSION,
             payload = JSONObject().put("parts", JSONArray(parts)),
         )
 
@@ -123,21 +141,41 @@ object Protocol {
             idx?.let { put("idx", it) }
             total?.let { put("total", it) }
         }
-        return Envelope(cmd = Proto.PUT, model = model, eid = eid, payload = p)
+        return Envelope(cmd = Proto.PUT, model = model, eid = eid, payload = p, proto = Proto.VERSION)
     }
 
     fun putError(model: String, eid: String, part: String, error: String): Envelope =
         Envelope(
-            cmd = Proto.PUT, model = model, eid = eid,
+            cmd = Proto.PUT, model = model, eid = eid, proto = Proto.VERSION,
             payload = JSONObject().put("part", part).put("error", error),
         )
 
-    fun ota(model: String, eid: String?, action: String, args: JSONObject? = null): Envelope =
+    fun ota(model: String, eid: String?, action: String, args: JSONObject? = null, reqId: String? = null): Envelope =
         Envelope(
-            cmd = Proto.OTA, model = model, eid = eid,
+            cmd = Proto.OTA, model = model, eid = eid, proto = Proto.VERSION, reqId = reqId,
             payload = JSONObject().apply {
                 put("action", action)
                 args?.let { put("args", it) }
+            },
+        )
+
+    fun wantLatest(model: String, name: String? = null): Envelope =
+        Envelope(cmd = Proto.WANT_LATEST, model = model, name = name, proto = Proto.VERSION)
+
+    fun ackAll(model: String, ver: Long): Envelope =
+        Envelope(
+            cmd = Proto.ACK, model = model, proto = Proto.VERSION,
+            payload = JSONObject().put("kind", "all").put("ver", ver),
+        )
+
+    fun ackOta(model: String, reqId: String, ok: Boolean, error: String? = null): Envelope =
+        Envelope(
+            cmd = Proto.ACK, model = model, proto = Proto.VERSION,
+            payload = JSONObject().apply {
+                put("kind", "ota")
+                put("reqId", reqId)
+                put("ok", ok)
+                error?.takeIf { it.isNotEmpty() }?.let { put("error", it) }
             },
         )
 
@@ -157,6 +195,10 @@ object Protocol {
         val ver = if (root.has("ver")) root.getLong("ver") else null
         val payload = if (root.has("payload")) root.getJSONObject("payload") else null
         val name = if (root.has("name")) root.getString("name") else null
+        val proto = if (root.has("proto")) root.getInt("proto") else null
+        val ackReq = if (root.has("ackReq")) root.getBoolean("ackReq") else null
+        val reqId = if (root.has("reqId")) root.getString("reqId") else null
+        reqId?.let { require(Proto.REQ_ID_RE.matches(it)) { "reqId 非法: $it" } }
 
         when (cmd) {
             Proto.ALL -> {
@@ -222,9 +264,34 @@ object Protocol {
                     require(p.getString("action") in Proto.ACTIONS) { "未知 action: ${p.optString("action")}" }
                 }
             }
+
+            Proto.WANT_LATEST -> {
+                require(payload == null) { "want_latest 不允许 payload" }
+            }
+
+            Proto.ACK -> {
+                val p = payload ?: error("ack 缺少 payload")
+                when (val kind = p.optString("kind")) {
+                    "all" -> {
+                        val extra = p.keys().asSequence().toSet() - setOf("kind", "ver")
+                        require(extra.isEmpty()) { "ack 出现未知字段: $extra" }
+                        val ackVer = p.getLong("ver")
+                        require(ackVer >= 1) { "ack ver 非法: $ackVer" }
+                    }
+                    "ota" -> {
+                        val extra = p.keys().asSequence().toSet() - setOf("kind", "reqId", "ok", "error")
+                        require(extra.isEmpty()) { "ack 出现未知字段: $extra" }
+                        val ackReqId = p.getString("reqId")
+                        require(Proto.REQ_ID_RE.matches(ackReqId)) { "ack reqId 非法: $ackReqId" }
+                        if (p.has("ok")) require(p.get("ok") is Boolean) { "ack ok 必须是布尔值" }
+                        if (p.has("error")) require(p.getString("error").length <= 200) { "ack error 过长" }
+                    }
+                    else -> error("未知 ack kind: $kind")
+                }
+            }
         }
 
-        Envelope(cmd, model, eid, ver, payload, name)
+        Envelope(cmd, model, eid, ver, payload, name, proto, ackReq, reqId)
     }
 
     /** content 内部存字符串，上行时若是合法 JSON 就发成对象 */

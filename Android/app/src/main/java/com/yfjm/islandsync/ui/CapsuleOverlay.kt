@@ -32,6 +32,9 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import com.yfjm.islandsync.SyncHub
 import com.yfjm.islandsync.core.IslandEngine
+import com.yfjm.islandsync.core.LyricDoc
+import com.yfjm.islandsync.core.LyricStore
+import com.yfjm.islandsync.core.Lyrics
 import com.yfjm.islandsync.core.MediaContent
 import com.yfjm.islandsync.core.PlatformInfo
 import com.yfjm.islandsync.core.SyncObject
@@ -67,7 +70,9 @@ class CapsuleOverlay(private val context: Context) {
 
     private var titleView: TextView? = null
     private var artistView: TextView? = null
+    private var lyricView: TextView? = null
     private var sourceView: TextView? = null
+    private var lyricDoc: LyricDoc? = null
     private var coverView: android.widget.ImageView? = null
 
     /** 已请求过封面的 (id, 时间)，用于 5s 节流 */
@@ -102,6 +107,24 @@ class CapsuleOverlay(private val context: Context) {
     }
 
     private val autoHide = Runnable { hide() }
+
+    /** 本地按 pos + posAt 推算进度，驱动胶囊进度条连续走 */
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            if (!showing) return
+            updateProgressOnly()
+            main.postDelayed(this, PROGRESS_TICK_MS)
+        }
+    }
+
+    private fun updateProgressOnly() {
+        val o = currentIsland() ?: return
+        val media = MediaContent.decode(o.content) ?: return
+        val now = System.currentTimeMillis()
+        barView?.progress = media.currentProgressPermille(now)
+        val line = Lyrics.findLine(lyricDoc, media.currentPositionMs(now)).second?.text ?: ""
+        lyricView?.text = line
+    }
 
     // ================= 对外 =================
 
@@ -230,14 +253,22 @@ class CapsuleOverlay(private val context: Context) {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        // 岛的来源设备（来自哪台机器）
+        // 原来设备信息所在的位置：歌词行
+        val lyric = TextView(context).apply {
+            setTextColor(Color.parseColor("#E6FFFFFF"))
+            textSize = 12.5f
+            maxLines = 1
+            gravity = Gravity.CENTER_HORIZONTAL
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        // 岛的来源设备（来自哪台机器）：下移到进度条下方
         val source = TextView(context).apply {
             setTextColor(Color.parseColor("#8CFFFFFF"))
             textSize = 10f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply { max = PROGRESS_MAX }
 
         val cover = android.widget.ImageView(context).apply {
             scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
@@ -304,6 +335,7 @@ class CapsuleOverlay(private val context: Context) {
             setPadding(dp(18), dp(16), dp(18), dp(16))
             addView(topRow, LinearLayout.LayoutParams(MATCH, 0, 1f))
             addView(bar, LinearLayout.LayoutParams(MATCH, dp(5)).apply { topMargin = dp(10) })
+            addView(lyric, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, dp(24).toFloat())
@@ -344,6 +376,7 @@ class CapsuleOverlay(private val context: Context) {
         coverView = cover
         titleView = title
         artistView = artist
+        lyricView = lyric
         sourceView = source
         barView = bar
         this.playBtn = play
@@ -375,6 +408,7 @@ class CapsuleOverlay(private val context: Context) {
         )
         titleView?.setTextColor(theme.text)
         artistView?.setTextColor(alphaColor(theme.text, 0.70f))
+        lyricView?.setTextColor(alphaColor(theme.text, 0.88f))
         sourceView?.setTextColor(alphaColor(theme.text, 0.55f))
         coverView?.background = GradientDrawable().apply {
             cornerRadius = dp(12).toFloat()
@@ -436,13 +470,17 @@ class CapsuleOverlay(private val context: Context) {
 
         val media = MediaContent.decode(o.content)
         val playing = media?.playing != false
-        val progress = (media?.progress ?: 0).coerceIn(0, 100)
+        val progress = media?.currentProgressPermille() ?: 0
+        lyricDoc = LyricStore.read(context, media)?.let { Lyrics.parse(it) }
 
         titleView?.text = media?.title ?: o.content.ifEmpty { "岛" }
         titleView?.isSelected = true   // 重新选上，让 marquee 继续跑
         artistView?.text = media?.artist?.ifEmpty { null } ?: o.model
-        // 来源设备（优先用对端上报的真名，其次内置代号库，最后原样 model）
+        // 来源设备移到进度条下方；原来这一行给歌词
         sourceView?.text = "来自 " + DeviceNames.of(o.originDeviceId, SyncHub.peerNames[o.originDeviceId])
+        lyricView?.text = media?.let {
+            Lyrics.findLine(lyricDoc, it.currentPositionMs()).second?.text ?: ""
+        } ?: ""
         barView?.progress = progress
 
 
@@ -663,13 +701,12 @@ class CapsuleOverlay(private val context: Context) {
             SyncHub.log("overlay → 本机 $action")
             return
         }
-        val env = com.yfjm.islandsync.core.Protocol.ota(model, o.eid, action)
         main.removeCallbacks(autoHide)
         main.postDelayed(autoHide, IDLE_MS)
         scope.launch {
-            withContext(Dispatchers.IO) { SyncHub.unicast(model, env) }
-                .onSuccess { SyncHub.log("overlay → ota $action 已发出") }
-                .onFailure { SyncHub.log("overlay → ota $action 失败: ${it.message}") }
+            withContext(Dispatchers.IO) {
+                SyncHub.sendOta(model, o.eid, action, source = "overlay")
+            }
         }
     }
 
@@ -719,11 +756,14 @@ class CapsuleOverlay(private val context: Context) {
         showing = true
         main.removeCallbacks(autoHide)
         main.postDelayed(autoHide, IDLE_MS)
+        main.removeCallbacks(progressTicker)
+        main.postDelayed(progressTicker, PROGRESS_TICK_MS)
     }
 
     private fun hide(silent: Boolean = false) {
         val r = root ?: return
         main.removeCallbacks(autoHide)
+        main.removeCallbacks(progressTicker)
         val wasShowing = showing
         showing = false
 
@@ -778,6 +818,8 @@ class CapsuleOverlay(private val context: Context) {
             Notification.CATEGORY_ALARM,
         )
         const val IDLE_MS = 10_000L
+        const val PROGRESS_TICK_MS = 100L
+        const val PROGRESS_MAX = 1000
         const val RING = 3
         const val COMMIT = 34
         const val FLING_MIN = 900f

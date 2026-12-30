@@ -141,8 +141,12 @@ class SmtcPublisher:
         except Exception as e:
             self.on_log(f"SMTC 按钮事件失败: {e}")
 
-    def show(self, title, artist, cover_bytes=None, playing=True, album=None):
-        """把手机岛写进系统媒体控件（album 用来塞"来自 设备"那一行）"""
+    def show(self, title, artist, cover_bytes=None, playing=True, album=None, lyric=None):
+        """把岛写进系统媒体控件。
+
+        SMTC 没有独立歌词字段：有歌词行时放在第二行（artist 槽位），
+        原歌手/设备信息保留到 album_title；没有歌词时保持原样。
+        """
         if self._smtc is None:
             if not self.start():
                 return
@@ -151,8 +155,12 @@ class SmtcPublisher:
             du.type = MediaPlaybackType.MUSIC
             mp = du.music_properties
             mp.title = title or ""
-            mp.artist = artist or ""
-            mp.album_title = album or "岛际通"
+            if lyric and str(lyric).strip():
+                mp.artist = str(lyric).strip()
+                mp.album_title = artist or album or "岛际通"
+            else:
+                mp.artist = artist or ""
+                mp.album_title = album or "岛际通"
             if cover_bytes:
                 try:
                     du.thumbnail = asyncio.run(_thumb_async(cover_bytes))

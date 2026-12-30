@@ -26,12 +26,18 @@ import sys
 import tempfile
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import colorchooser, messagebox, simpledialog, ttk
 
-from pc_island import IslandSyncPC, load_pc_settings, valid_multicast
+from pc_island import IslandSyncPC, load_pc_settings, valid_multicast, current_position_ms, format_progress_ms
+import pc_lyrics
 from pc_media import SmtcWatcher, HAS_WINRT
 from pc_names import display_name
 from pc_pairing import PairingWindow
+from pc_lyrics_window import (
+    LyricsWindow, load_config as load_lyric_config,
+    save_config as save_lyric_config, normalize_config as normalize_lyric_config,
+    theme_color_from_cover,
+)
 from pc_smtc_workers import SessionWorker
 
 # ---------------- 外观常量（Miuix 浅色风格） ----------------
@@ -244,11 +250,22 @@ class MusicPCUI:
 
         self.selected = None
         self._last_refresh = 0.0
+        self._last_live_refresh = 0.0
         self.log_open = False
+        self.lyrics_window = None
+        self._last_lyric_key = None
+        self._shutting_down = False
 
         self.notify_on = tk.BooleanVar(value=bool(self.settings.get("notify_on", True)))
         self.collect_on = tk.BooleanVar(value=bool(self.settings.get("collect_on", True)))
         self.multicast_on = tk.BooleanVar(value=bool(self.settings.get("multicast_on", True)))
+        self.lyrics_on = tk.BooleanVar(value=bool(self.settings.get("lyrics_on", False)))
+        self.lyric_config = load_lyric_config()
+        self.lyric_transparent = tk.BooleanVar(value=bool(self.lyric_config.get("transparent", True)))
+        self.lyrics_locked = tk.BooleanVar(value=bool(self.lyric_config.get("locked", False)))
+        self.lyric_sync_theme = tk.BooleanVar(value=bool(self.lyric_config.get("sync_theme", True)))
+        self.lyric_controls = {}
+        self._lyric_theme_cache = {}
         self.advanced_on = tk.BooleanVar(value=bool(self.settings.get("advanced_on", False)))
         self.dev_on = tk.BooleanVar(value=bool(self.settings.get("dev_on", False)))
 
@@ -271,6 +288,7 @@ class MusicPCUI:
         self._update_advanced_labels()
         self._update_checks()
         self._refresh()
+        self._sync_lyrics_window()
 
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
         self.root.after(250, self._pump)
@@ -340,7 +358,7 @@ class MusicPCUI:
         remote.pack(fill="x")
         cols = ("model", "title", "artist", "progress", "playing")
         self.tree = ttk.Treeview(remote, columns=cols, show="headings", height=5)
-        for c, w, t in zip(cols, (130, 190, 130, 60, 70),
+        for c, w, t in zip(cols, (130, 180, 120, 105, 70),
                            ("设备", "歌名", "歌手", "进度", "播放")):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w")
@@ -430,6 +448,15 @@ class MusicPCUI:
             lbl.pack(anchor="w", pady=1)
             self.check_labels[key] = lbl
 
+        section_title(p, "桌面歌词")
+        _, body = make_card(p)
+        self._switch_row(body, "屏幕歌词", "在桌面上置顶显示当前歌词；开启后下方展开歌词设置",
+                          self.lyrics_on, self._on_lyrics_change)
+        self.lyrics_panel = tk.Frame(body, bg=CARD)
+        self._build_lyric_controls(self.lyrics_panel)
+        if self.lyrics_on.get():
+            self.lyrics_panel.pack(fill="x", pady=(6, 0))
+
         section_title(p, "高级")
         _, body = make_card(p)
         row = tk.Frame(body, bg=CARD)
@@ -481,6 +508,234 @@ class MusicPCUI:
     # ---------------- 开关 ----------------
     def _save(self):
         self.client.save_settings()
+
+    # ---------------- 桌面歌词 ----------------
+    def _build_lyric_controls(self, parent):
+        self._switch_row(parent, "锁定歌词", "锁定后不可拖动、不可滚轮调字号，鼠标点击可穿透",
+                         self.lyrics_locked, self._on_lyric_lock_change)
+        self._switch_row(parent, "跟随主题色", "当前行跟随当前歌曲封面主题色，下一行同色淡显；关闭后可自定义颜色",
+                         self.lyric_sync_theme, self._on_lyric_sync_theme_change)
+        self._switch_row(parent, "背景透明", "只显示文字；关闭后使用深色背景并应用不透明度",
+                         self.lyric_transparent, self._on_lyric_transparent_change)
+        for key, title in (("font_size", "字号"), ("stroke_width", "描边粗细"), ("alpha", "不透明度")):
+            row = tk.Frame(parent, bg=CARD)
+            row.pack(fill="x", pady=(4, 0))
+            tk.Label(row, text=title, bg=CARD, fg=TEXT, font=font(9), anchor="w").pack(side="left")
+            plus = tk.Button(row, text="+", width=3, command=lambda k=key: self._change_lyric_value(k, 1),
+                             bg="#F2F2F7", relief="flat", bd=0, cursor="hand2", font=font(9), pady=2)
+            plus.pack(side="right")
+            minus = tk.Button(row, text="−", width=3, command=lambda k=key: self._change_lyric_value(k, -1),
+                              bg="#F2F2F7", relief="flat", bd=0, cursor="hand2", font=font(9), pady=2)
+            minus.pack(side="right", padx=(4, 0))
+            value = tk.Label(row, text="", bg=CARD, fg=SUBTEXT, font=font(9), width=8, anchor="e")
+            value.pack(side="right", padx=(0, 4))
+            self.lyric_controls[key] = value
+        self.lyric_current_btn = flat_button(parent, "", lambda: self._pick_lyric_color("current_color"),
+                                              bg="#F2F2F7")
+        self.lyric_current_btn.pack(fill="x", pady=(8, 0))
+        self.lyric_next_btn = flat_button(parent, "", lambda: self._pick_lyric_color("next_color"),
+                                          bg="#F2F2F7")
+        self.lyric_next_btn.pack(fill="x", pady=(4, 0))
+        self._refresh_lyric_controls()
+
+    def _refresh_lyric_controls(self):
+        cfg = self.lyric_config
+        self.lyrics_locked.set(bool(cfg.get("locked", False)))
+        self.lyric_transparent.set(bool(cfg.get("transparent", True)))
+        self.lyric_sync_theme.set(bool(cfg.get("sync_theme", True)))
+        for key, label in getattr(self, "lyric_controls", {}).items():
+            if key == "font_size":
+                label.configure(text=f"{int(cfg['font_size'])} px")
+            elif key == "stroke_width":
+                label.configure(text=f"{int(cfg['stroke_width'])}")
+            elif key == "alpha":
+                label.configure(text=f"{int(round(float(cfg['alpha']) * 100))}%")
+        sync_theme = bool(cfg.get("sync_theme", True))
+        if hasattr(self, "lyric_current_btn"):
+            self.lyric_current_btn.configure(
+                text="当前行颜色：跟随主题色" if sync_theme else f"当前行颜色：{cfg['current_color']}",
+                state="disabled" if sync_theme else "normal",
+            )
+        if hasattr(self, "lyric_next_btn"):
+            self.lyric_next_btn.configure(
+                text="下一行颜色：同色淡显" if sync_theme else f"下一行颜色：{cfg['next_color']}",
+                state="disabled" if sync_theme else "normal",
+            )
+
+    def _sync_lyrics_panel_visibility(self):
+        if self.lyrics_on.get():
+            if not self.lyrics_panel.winfo_manager():
+                self.lyrics_panel.pack(fill="x", pady=(6, 0))
+            self._refresh_lyric_controls()
+        else:
+            self.lyrics_panel.pack_forget()
+
+    def _on_lyric_sync_theme_change(self):
+        self._apply_lyric_style(sync_theme=bool(self.lyric_sync_theme.get()))
+
+    def _on_lyric_style_changed(self):
+        self._refresh_lyric_controls()
+
+    def _apply_lyric_style(self, **changes):
+        self.lyric_config.update(changes)
+        normalize_lyric_config(self.lyric_config)
+        save_lyric_config(self.lyric_config)
+        w = self.lyrics_window
+        if w is not None and w.is_alive():
+            keys = ("transparent", "alpha", "font_size", "current_color",
+                    "next_color", "stroke_width", "locked", "sync_theme")
+            w.update_config(**{k: self.lyric_config[k] for k in keys})
+            self._update_lyrics_window(force=True)
+        self._refresh_lyric_controls()
+
+    def _on_lyric_lock_change(self):
+        locked = bool(self.lyrics_locked.get())
+        self._apply_lyric_style(locked=locked)
+        self._log("屏幕歌词锁定：" + ("开" if locked else "关"))
+
+    def _on_lyric_transparent_change(self):
+        self._apply_lyric_style(transparent=bool(self.lyric_transparent.get()))
+
+    def _change_lyric_value(self, key, direction):
+        cfg = self.lyric_config
+        if key == "font_size":
+            self._apply_lyric_style(font_size=int(cfg["font_size"]) + 2 * direction)
+        elif key == "stroke_width":
+            self._apply_lyric_style(stroke_width=int(cfg["stroke_width"]) + direction)
+        elif key == "alpha":
+            changes = {"alpha": round(float(cfg["alpha"]) + 0.1 * direction, 2)}
+            if cfg.get("transparent"):
+                changes["transparent"] = False
+            self._apply_lyric_style(**changes)
+
+    def _pick_lyric_color(self, key):
+        title = "选当前行颜色" if key == "current_color" else "选下一行颜色"
+        _rgb, hex_color = colorchooser.askcolor(color=self.lyric_config.get(key), title=title, parent=self.root)
+        if hex_color:
+            self._apply_lyric_style(**{key: hex_color})
+
+    def _on_lyrics_change(self):
+        on = bool(self.lyrics_on.get())
+        self.settings["lyrics_on"] = on
+        self._save()
+        if on:
+            self._sync_lyrics_window()
+            self._log("屏幕歌词：开")
+        else:
+            w = self.lyrics_window
+            self.lyrics_window = None
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            self._log("屏幕歌词：关")
+        self._sync_lyrics_panel_visibility()
+
+    def _on_lyrics_closed(self):
+        self.lyrics_window = None
+        if self._shutting_down:
+            return
+        self.lyrics_on.set(False)
+        self.settings["lyrics_on"] = False
+        self._save()
+        self._sync_lyrics_panel_visibility()
+        self._log("屏幕歌词：关")
+
+    def _sync_lyrics_window(self):
+        if self.lyrics_on.get():
+            if self.lyrics_window is None or not self.lyrics_window.is_alive():
+                try:
+                    self.lyrics_window = LyricsWindow(
+                        self.root, on_close=self._on_lyrics_closed,
+                        config=self.lyric_config, on_change=self._on_lyric_style_changed,
+                    )
+                except Exception as exc:
+                    self.lyrics_window = None
+                    self.lyrics_on.set(False)
+                    self.settings["lyrics_on"] = False
+                    self._save()
+                    self._log(f"屏幕歌词启动失败: {exc}")
+                    return
+                self._last_lyric_key = None
+            self._update_lyrics_window()
+        else:
+            w = self.lyrics_window
+            self.lyrics_window = None
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+    def _desktop_lyric_content(self):
+        """返回 (content, cover_bytes)。优先级：选中岛 > 本机播放 > 远端播放 > 本机 > 任意远端。"""
+        c = self.client
+        sel = self.selected
+        if sel and ":" in sel:
+            model, eid = sel.split(":", 1)
+            isl = c.objects.get(model, {}).get(eid)
+            if isl is not None and isinstance(isl.content, dict):
+                return isl.content, c.covers.get(sel)
+        local_cover = getattr(c, "my_cover_bytes", None)
+        local = c.my_content
+        if isinstance(local, dict) and local.get("title") and bool(local.get("playing", True)):
+            return local, local_cover
+        remotes = []
+        for model, part in c.objects.items():
+            if model == c.model:
+                continue
+            for eid, isl in part.items():
+                if isinstance(isl.content, dict) and isl.content.get("title"):
+                    iid = f"{model}:{eid}"
+                    remotes.append((isl.content, c.covers.get(iid)))
+        for ct, cover in remotes:
+            if bool(ct.get("playing", True)):
+                return ct, cover
+        if isinstance(local, dict) and local.get("title"):
+            return local, local_cover
+        return remotes[0] if remotes else (None, None)
+
+    def _lyric_theme_for_cover(self, cover):
+        if not cover:
+            return None
+        key = (len(cover), hash(cover))
+        if key in self._lyric_theme_cache:
+            return self._lyric_theme_cache[key]
+        color = theme_color_from_cover(cover)
+        if len(self._lyric_theme_cache) > 64:
+            self._lyric_theme_cache.clear()
+        self._lyric_theme_cache[key] = color
+        return color
+
+    def _update_lyrics_window(self, force=False):
+        w = self.lyrics_window
+        if w is None or not w.is_alive():
+            return
+        content, cover = self._desktop_lyric_content()
+        if content is None:
+            current, upcoming = "等待播放", ""
+        else:
+            try:
+                pos_ms = int(current_position_ms(content, int(time.time() * 1000)))
+            except Exception:
+                pos_ms = 0
+            try:
+                current, upcoming = pc_lyrics.lines_for_content(content, pos_ms)
+            except Exception:
+                current, upcoming = "暂无歌词", ""
+        try:
+            w.set_theme_color(self._lyric_theme_for_cover(cover))
+        except Exception:
+            pass
+        key = current + "\x00" + upcoming
+        if not force and key == self._last_lyric_key:
+            return
+        self._last_lyric_key = key
+        try:
+            w.set_lyrics(current, upcoming)
+        except Exception:
+            pass
 
     def _on_notify_change(self):
         on = bool(self.notify_on.get())
@@ -674,17 +929,37 @@ class MusicPCUI:
                 dirty = True
             elif kind == "ota":
                 action, payload = args[0], args[1]
+                controller_ip = args[2] if len(args) > 2 else None
                 self._log(f"← ota {action}")
-                self._handle_ota(action, (payload or {}).get("args") or {})
+                self._handle_ota(action, (payload or {}).get("args") or {}, controller_ip)
+            elif kind == "lyrics":
+                model, eid = args[0], args[1]
+                self._log(f"← {model} 歌词已保存 {eid}")
+                dirty = True
             elif kind == "current":
                 if self.collect_on.get():
                     self.cur_var.set(args[0])
 
         # 刷新节流（手机端同款思路）：最多 0.5s 刷一次
         now = time.time()
+        # 有正在播放的远端岛时，进度列需要按本地时钟持续刷新（mm:ss 才会连续走）
+        has_playing_remote = any(
+            model != self.client.model and bool(isl.content.get("playing", True))
+            for model, part in self.client.objects.items()
+            for isl in part.values()
+        )
+        if has_playing_remote and now - self._last_live_refresh >= 0.25:
+            self._last_live_refresh = now
+            dirty = True
         if dirty and now - self._last_refresh >= 0.5:
             self._last_refresh = now
             self._refresh()
+
+        if self.lyrics_window is not None:
+            try:
+                self._update_lyrics_window()
+            except Exception:
+                pass
 
         self.root.after(250, self._pump)
 
@@ -702,7 +977,7 @@ class MusicPCUI:
                 ct = isl.content
                 desired[isl.id] = (
                     model, ct.get("title", ""), ct.get("artist", ""),
-                    f"{ct.get('progress', 0)}%",
+                    format_progress_ms(ct, int(now * 1000)),
                     "播放中" if ct.get("playing", True) else "已暂停",
                 )
 
@@ -787,7 +1062,7 @@ class MusicPCUI:
         self._update_checks()
 
     # ---------------- SMTC → 岛 ----------------
-    def _on_media(self, title, artist, album, dur_ms, pos_ms, playing, app, cover):
+    def _on_media(self, title, artist, album, dur_ms, pos_ms, playing, app, cover, pos_at_ms=None):
         if not self.collect_on.get():
             return
         if title is None:
@@ -798,8 +1073,12 @@ class MusicPCUI:
             return
 
         pct = int(pos_ms * 100 / dur_ms) if dur_ms > 0 else 0
-        self._post("current", f"{title}  —  {artist}\n来自 {app}   {pos_ms // 1000}s / {dur_ms // 1000}s"
-                              f"   {'播放中' if playing else '已暂停'}")
+        if dur_ms > 0:
+            self._post("current", f"{title}  —  {artist}\n来自 {app}   {pos_ms // 1000}s / {dur_ms // 1000}s"
+                                  f"   {'播放中' if playing else '已暂停'}")
+        else:
+            self._post("current", f"{title}  —  {artist}\n来自 {app}   进度未知"
+                                  f"   {'播放中' if playing else '已暂停'}")
 
         cur = self.client.my_content
         same_song = bool(cur and cur.get("title") == title and cur.get("artist") == artist)
@@ -808,18 +1087,23 @@ class MusicPCUI:
             self.client.create_media(title, artist,
                                      dur_ms=dur_ms if dur_ms > 0 else 0,
                                      progress_pct=pct, playing=playing,
-                                     cover_bytes=cover)
-            self._post("log", f"换歌 → 发布 {title} - {artist}")
+                                     cover_bytes=cover,
+                                     pos_ms=pos_ms if dur_ms > 0 else None,
+                                     pos_at_ms=pos_at_ms)
+            self._post("log", f"换歌 → 发布 {title} - {artist}" + (f" ({dur_ms // 1000}s)" if dur_ms > 0 else ""))
         else:
-            self.client.update_media(progress_pct=pct, playing=playing)
+            self.client.update_media(progress_pct=pct, playing=playing,
+                                     pos_ms=pos_ms if dur_ms > 0 else None,
+                                     dur_ms=dur_ms, pos_at_ms=pos_at_ms)
 
-    def _handle_ota(self, action, args):
-        """对方要求控制本机：直接用 SMTC 执行"""
+    def _handle_ota(self, action, args, controller_ip=None):
+        """对方要求控制本机：直接用 SMTC 执行，然后先单播回控制方、再组播一次 all。"""
         if self.watcher is None:
             self._log("本地控制失败：采集已关闭")
             return
         ok = self.watcher.control(action, args)
         self._log(f"本地执行 {action} → {'成功' if ok else '失败/不支持'}")
+        self.client.send_ota_all(controller_ip)
 
     # ---------------- 控件 ----------------
     def local_control(self, action):
@@ -861,7 +1145,9 @@ class MusicPCUI:
         except Exception:
             pass
         self.pairing_window = PairingWindow(
-            self.root, self.client.security, self.client.model, self.client.name
+            self.root, self.client.security, self.client.model, self.client.name,
+            on_success=lambda peer_model, peer_ip, peer_name:
+                self.client.register_peer(peer_model, peer_ip, peer_name),
         )
 
     def demo_publish(self):
@@ -883,6 +1169,7 @@ class MusicPCUI:
             ct = isl.content
             cover = self.client.covers.get(iid)
             cover_sig = (len(cover), hash(cover)) if cover else None
+            # SMTC 暂时恢复原布局：标题 = 歌名，第二行 = 歌手 · 设备
             sig = (ct.get("title", ""), ct.get("artist", ""),
                    bool(ct.get("playing", True)), cover_sig)
 
@@ -920,6 +1207,14 @@ class MusicPCUI:
             return None
 
     def shutdown(self):
+        self._shutting_down = True
+        w = self.lyrics_window
+        self.lyrics_window = None
+        if w is not None:
+            try:
+                w.close()
+            except Exception:
+                pass
         for w in list(self._workers.values()):
             try:
                 w.stop()

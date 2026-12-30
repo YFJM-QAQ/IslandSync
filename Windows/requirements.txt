@@ -8,3 +8,4 @@ winrt-Windows.Media
 winrt-Windows.Media.Core
 winrt-Windows.Media.Playback
 cryptography>=41.0.0
+Pillow>=10.0.0

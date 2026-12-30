@@ -400,6 +400,9 @@ class PairingManager(private val context: Context) {
         peerConfirmed = false
         pairReqJson = null
         grantJson = null
+        if (peerModel.isNotEmpty() && peerIpAddr.isNotEmpty()) {
+            SyncHub.peerIp[peerModel] = peerIpAddr
+        }
         state = state.copy(phase = PairingPhase.SUCCESS, code = null, message = "配对成功，已加入同一个房间", hasRoom = true)
     }
 
